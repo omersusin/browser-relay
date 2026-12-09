@@ -28,6 +28,37 @@ import java.util.Locale
  */
 internal object ExtensionMigrator {
 
+    /**
+     * Firefox records built-in system components in extensions.json with the
+     * same shape as user add-ons. They have no store counterpart and no user
+     * data, so showing them as transferable extensions (and searching the
+     * Chrome Web Store for them) only creates noise and false warnings.
+     */
+    private val SYSTEM_EXTENSION_LOCATIONS = setOf(
+        "app-builtin",
+        "app-builtin-addons",
+        "app-system-addons",
+        "app-system-defaults",
+        "app-system-local",
+        "app-system-profile",
+        "app-system-share",
+        "app-system-user",
+        "app-global"
+    )
+
+    /**
+     * Fallback for older profiles where `location` is missing. These are the
+     * Android Components and WebCompat components shipped inside Firefox.
+     */
+    private val KNOWN_SYSTEM_EXTENSION_IDS = setOf(
+        "ads@mozac.org",
+        "icons@mozac.org",
+        "fxa@mozac.org",
+        "readerview@mozac.org",
+        "cookies@mozac.org",
+        "webcompat@mozilla.org"
+    )
+
     data class Extension(
         val id: String,
         val name: String,
@@ -108,7 +139,10 @@ internal object ExtensionMigrator {
                         val addon = addons.optJSONObject(i) ?: continue
                         if (addon.optString("type") != "extension") continue
                         val id = addon.optString("id")
-                        if (id.isBlank() || !seen.add(id)) continue
+                        if (id.isBlank() || isSystemExtension(id, addon.optString("location"))) {
+                            continue
+                        }
+                        if (!seen.add(id)) continue
                         val locale = addon.optJSONObject("defaultLocale")
                         val name = locale?.optString("name")
                             ?.takeIf { it.isNotBlank() }
@@ -278,8 +312,9 @@ th{background:#222} code{color:#ffcc80}.warn{color:#ffb74d}
 <p class="warn">Firefox → Chromium: matching Chrome Web Store extensions are resolved, downloaded
 as CRX, and their storage.local values are converted to Chromium's LevelDB. The final
 <b>Add to Chrome</b> tap is required by the store. Other directions only list store links and data paths.</p>
-<p>Source: ${source.size} extension(s), target: ${target.size} extension(s), name matches: ${matched.size}.</p>
-<table><thead><tr><th>Name</th><th>ID</th><th>Version</th><th>Target match</th><th>Store</th><th>Source data paths</th></tr></thead>
+<p>Source: ${source.size} extension(s), target installed: ${target.size}, name matches: ${matched.size}.</p>
+<p>Target match means the extension is already installed in the target browser. Chrome Web Store matching, CRX download and storage conversion are run separately for Firefox → Chromium.</p>
+<table><thead><tr><th>Name</th><th>ID</th><th>Version</th><th>Installed in target</th><th>Store</th><th>Source data paths</th></tr></thead>
 <tbody>$rows</tbody></table>
 <p>Generated ${escape(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))}</p>
 </body></html>"""
@@ -300,6 +335,10 @@ as CRX, and their storage.local values are converted to Chromium's LevelDB. The 
             else -> "https://addons.mozilla.org/android/search/?q=$encoded"
         }
     }
+
+    private fun isSystemExtension(id: String, location: String): Boolean =
+        location in SYSTEM_EXTENSION_LOCATIONS ||
+            (location.isBlank() && id in KNOWN_SYSTEM_EXTENSION_IDS)
 
     private suspend fun resolveChromiumName(idDir: String, raw: String): String {
         if (!raw.startsWith("__MSG_") || !raw.endsWith("__")) return raw
