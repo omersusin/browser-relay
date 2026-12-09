@@ -318,6 +318,24 @@ gecko_profile_from_ini() {
     return 1
 }
 
+# Old Trestle builds created migrator.<timestamp>.default profiles without
+# the browser's consent. Trust such a profile only after Firefox/Gecko has
+# written its startup markers (times.json or compatibility.ini). Profiles
+# created by the browser itself are trusted.
+gecko_profile_initialized() {
+    local profile="$1"
+    case "$(basename "$profile")" in
+        migrator.*)
+            # Trestle-created fallback from an older build: only trust it once
+            # the browser itself has written its startup markers.
+            [ -f "${profile}/times.json" ] || [ -f "${profile}/compatibility.ini" ]
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
 find_gecko_profile() {
     local pkg="$1"
     G_PROFILE=""
@@ -355,7 +373,12 @@ find_gecko_profile() {
         done
 
         for d in "$mozilla_dir"/*/; do
-            if [ -d "$d" ]; then
+            [ -d "$d" ] || continue
+            # Ignore shared Gecko directories such as crashreports/ or
+            # datareporting/. Only a directory with profile files is a profile.
+            if [ -f "${d}prefs.js" ] || [ -f "${d}times.json" ] || \
+               [ -f "${d}places.sqlite" ] || [ -f "${d}extensions.json" ] || \
+               [ -f "${d}compatibility.ini" ]; then
                 G_PROFILE="${d%/}"
                 log_warn "Profile (first directory): $G_PROFILE"
                 return 0
@@ -363,15 +386,19 @@ find_gecko_profile() {
         done
     fi
 
-    # 2. Broad search
+    # 2. Broad search. Do not mistake files/ for a profile: Fenix keeps
+    # places.sqlite in files/, but profiles live in files/mozilla/<name>.
     if [ -d "$dd/files" ]; then
-        local found
-        found=$(find "$dd/files" -name "places.sqlite" -type f 2>/dev/null | head -1)
-        if [ -n "$found" ]; then
-            G_PROFILE=$(dirname "$found")
+        local found parent
+        for found in $(find "$dd/files" -name "places.sqlite" -type f 2>/dev/null); do
+            parent=$(dirname "$found")
+            case "$parent" in
+                "$dd/files"|"$mozilla_dir") continue ;;
+            esac
+            G_PROFILE="$parent"
             log_ok "Profile (find): $G_PROFILE"
             return 0
-        fi
+        done
     fi
 
     log_error "PROFILE NOT FOUND: $pkg"
@@ -382,12 +409,15 @@ ensure_dst_profile() {
     local pkg="$1"
 
     find_gecko_profile "$pkg"
-    if [ -n "$G_PROFILE" ]; then
+    if [ -n "$G_PROFILE" ] && gecko_profile_initialized "$G_PROFILE"; then
         log_ok "Target profile exists: $G_PROFILE"
         return 0
     fi
+    if [ -n "$G_PROFILE" ]; then
+        log_warn "Target profile exists but the browser has not initialized it: $G_PROFILE"
+    fi
 
-    log_info "Target profile missing, starting browser..."
+    log_info "Target profile missing or not initialized, starting browser..."
     local attempt=1
     while [ "$attempt" -le 3 ]; do
         local intent
@@ -403,39 +433,21 @@ ensure_dst_profile() {
         sleep 2
 
         find_gecko_profile "$pkg"
-        if [ -n "$G_PROFILE" ]; then
+        if [ -n "$G_PROFILE" ] && gecko_profile_initialized "$G_PROFILE"; then
             log_ok "Clean profile created: $G_PROFILE"
             return 0
         fi
         attempt=$((attempt + 1))
     done
 
-    # Android may block background launches. Create the conventional profile
-    # directory; Firefox initialises it on the next launch.
-    local dd
-    dd=$(find_data_dir "$pkg")
-    if [ -n "$dd" ]; then
-        local md="${dd}/files/mozilla"
-        if [ ! -f "${md}/profiles.ini" ]; then
-            local name="migrator.$(date +%s).default"
-            mkdir -p "${md}/${name}" 2>/dev/null
-            cat > "${md}/profiles.ini" << INIEOF
-[Profile0]
-Name=default
-IsRelative=1
-Path=$name
-Default=1
-[General]
-StartWithLastProfile=1
-Version=2
-INIEOF
-            G_PROFILE="${md}/${name}"
-            log_warn "Browser did not create a profile; using empty profile: $G_PROFILE"
-            return 0
-        fi
-    fi
-
-    log_error "Could not create profile: $pkg"
+    # Do not write into a synthetic profile. Firefox-family browsers select
+    # profiles through profiles.ini and may create a brand-new profile on the
+    # next launch, leaving the synthetic directory unused. That is exactly how
+    # extensions and history appear to "disappear" after a migration.
+    G_PROFILE=""
+    log_error "TARGET PROFILE NOT INITIALIZED: $pkg"
+    log_error "Open $pkg once and finish its first-run/setup screen, then run this migration again."
+    log_error "Trestle stopped before copying data into an unused profile."
     return 1
 }
 
@@ -459,7 +471,6 @@ main() {
     log_info "============================================"
 
     check_root
-    check_sqlite3
     check_package "$SRC" || exit 1
     check_package "$DST" || exit 1
 
@@ -508,7 +519,10 @@ main() {
     # ==== PHASE 1: Target Profile ====
     log_info "PHASE 1: TARGET PROFILE"
 
-    ensure_dst_profile "$DST"
+    if ! ensure_dst_profile "$DST"; then
+        log_error "TARGET PROFILE NOT READY: no usable profile was created by $DST."
+        exit 1
+    fi
     local dst_profile="$G_PROFILE"
     local dst_dd="$G_DATA_DIR"
     local dst_files="$dst_dd/files"

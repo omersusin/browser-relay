@@ -46,7 +46,21 @@ class CrossEngineMigrator(private val context: Context) {
             if (!RootHelper.checkRoot()) {
                 return@withContext MigrationResult.Failure("Root access is required for cross-engine migration.")
             }
+            RootHelper.exec(
+                "mkdir -p ${BrowserPaths.q(WORK_DIR)}; : > ${BrowserPaths.q(LOG_FILE)}"
+            )
             appendLog("=== Cross-engine migration: $sourcePkg ($sourceEngine) -> $targetPkg ($targetEngine) ===")
+
+            if (options.includeExtensions &&
+                targetEngine == BrowserType.CHROMIUM &&
+                !BrowserCatalog.chromiumExtensionUiAvailable(targetPkg)
+            ) {
+                warnings.add(
+                    "Extensions: $targetPkg is Chrome for Android, which does not load desktop " +
+                        "extensions. The extension report and data bridge still run, but the " +
+                        "target UI cannot show those extensions. Use an extension-capable build."
+                )
+            }
 
             val sourceChromium = if (sourceEngine == BrowserType.CHROMIUM) {
                 BrowserPaths.chromiumProfile(sourcePkg)
@@ -90,7 +104,7 @@ class CrossEngineMigrator(private val context: Context) {
                         (targetGecko == null || !BrowserPaths.exists(targetGecko.placesDb)))
 
             if (targetNeedsInit) {
-                emit(onProgress, 0, "Cross-engine", "Target profile missing. Opening $targetPkg once...", 8)
+                emit(onProgress, 0, "Cross-engine", "Target has no profile yet. Opening $targetPkg once; finish its setup if shown...", 8)
                 if (targetEngine == BrowserType.CHROMIUM) {
                     BrowserPaths.ensureChromiumProfile(targetPkg)
                 } else {
@@ -115,7 +129,9 @@ class CrossEngineMigrator(private val context: Context) {
                 (targetGecko == null || !BrowserPaths.exists(targetGecko.placesDb))
             ) {
                 return@withContext MigrationResult.Failure(
-                    "Firefox target places.sqlite not found for $targetPkg. Open the target browser once, then retry."
+                    "Target profile is not ready for $targetPkg. Open the target browser once, " +
+                        "complete any first-run/setup screen, close it, then retry. " +
+                        "Trestle will not copy data into an unused synthetic profile."
                 )
             }
 
@@ -269,6 +285,7 @@ class CrossEngineMigrator(private val context: Context) {
                 LOG_FILE
             )
         } finally {
+            exportLogToPublic()
             cleanupCache()
         }
     }
@@ -1125,6 +1142,29 @@ class CrossEngineMigrator(private val context: Context) {
             "mkdir -p ${BrowserPaths.q(WORK_DIR)}; " +
                 "cat >> ${BrowserPaths.q(LOG_FILE)} <<'CE_LOG'\n$safe\nCE_LOG"
         )
+    }
+
+    /**
+     * Same-engine runs export their log through DataMover; cross-engine runs
+     * used to leave it only in /data/local/tmp. Keep a copy next to the
+     * extension reports so the user can send one file after a failed bridge.
+     */
+    private suspend fun exportLogToPublic() {
+        try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            RootHelper.exec(
+                "mkdir -p ${BrowserPaths.q(PUBLIC_REPORT_DIR)} 2>/dev/null || true; " +
+                    "cp -f ${BrowserPaths.q(LOG_FILE)} " +
+                    "${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-$stamp.log")} " +
+                    "2>/dev/null || true; " +
+                    "cp -f ${BrowserPaths.q(LOG_FILE)} " +
+                    "${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-latest.log")} " +
+                    "2>/dev/null || true; " +
+                    "chmod 644 ${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-latest.log")} " +
+                    "2>/dev/null || true"
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun cleanupCache() {

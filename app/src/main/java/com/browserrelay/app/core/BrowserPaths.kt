@@ -225,6 +225,13 @@ object BrowserPaths {
         return best
     }
 
+    private suspend fun isLikelyGeckoProfile(dir: String): Boolean =
+        exists("$dir/prefs.js") ||
+            exists("$dir/times.json") ||
+            exists("$dir/compatibility.ini") ||
+            exists("$dir/places.sqlite") ||
+            exists("$dir/extensions.json")
+
     suspend fun geckoProfile(pkg: String): GeckoProfile? {
         val dd = dataDir(pkg) ?: return null
         val files = "$dd/files"
@@ -237,7 +244,8 @@ object BrowserPaths {
             val dirs = RootHelper.exec(
                 "find ${q(mozilla)} -mindepth 1 -maxdepth 1 -type d 2>/dev/null"
             ).outputLines.filter { it.startsWith("/") }
-            profile = dirs.firstOrNull { it.contains(".default") } ?: dirs.firstOrNull()
+            profile = dirs.firstOrNull { it.contains(".default") && isLikelyGeckoProfile(it) }
+                ?: dirs.firstOrNull { isLikelyGeckoProfile(it) }
         }
 
         val places = when {
@@ -250,35 +258,37 @@ object BrowserPaths {
         return GeckoProfile(dd, files, profile, places ?: "$files/places.sqlite")
     }
 
+    /**
+     * Old Trestle builds created migrator.<timestamp>.default profiles without
+     * the browser's consent. Trust such a profile only after Gecko has written
+     * its startup markers. Profiles created by the browser itself are trusted.
+     */
+    private suspend fun geckoProfileInitialized(profile: GeckoProfile): Boolean {
+        val dir = profile.profileDir ?: return false
+        // Only old Trestle fallback profiles need the extra proof. A profile
+        // created by the browser itself is trusted even if a fork does not
+        // write times.json/compatibility.ini.
+        if (!File(dir).name.startsWith("migrator.")) return true
+        return exists("$dir/times.json") || exists("$dir/compatibility.ini")
+    }
+
     suspend fun ensureGeckoProfile(pkg: String): GeckoProfile? {
-        geckoProfile(pkg)?.let { if (exists(it.placesDb)) return it }
+        geckoProfile(pkg)?.let {
+            if (geckoProfileInitialized(it) && exists(it.placesDb)) return it
+        }
 
         startAndStop(pkg)
         delay(10_000)
-        geckoProfile(pkg)?.let { if (exists(it.placesDb)) return it }
-
-        // Create a conventional profile only if one is completely absent. A
-        // browser will initialise it on the next launch.
-        val dd = dataDir(pkg) ?: return null
-        val mozilla = "$dd/files/mozilla"
-        if (!exists("$mozilla/profiles.ini")) {
-            val name = "migrator.${System.currentTimeMillis() / 1000}.default"
-            val profile = "$mozilla/$name"
-            RootHelper.execMultiple(listOf(
-                "mkdir -p ${q(profile)}",
-                "cat > ${q("$mozilla/profiles.ini")} <<'EOF'\n" +
-                    "[Profile0]\n" +
-                    "Name=default\n" +
-                    "IsRelative=1\n" +
-                    "Path=$name\n" +
-                    "Default=1\n" +
-                    "[General]\n" +
-                    "StartWithLastProfile=1\n" +
-                    "Version=2\n" +
-                    "EOF"
-            ))
+        geckoProfile(pkg)?.let {
+            if (geckoProfileInitialized(it) && exists(it.placesDb)) return it
         }
-        return geckoProfile(pkg)
+
+        // Never synthesize a Gecko profile. Firefox-family browsers choose a
+        // profile from profiles.ini and can create another one on the next
+        // launch, which leaves the synthetic profile (and everything copied
+        // into it) unused. The caller must ask the user to finish the target's
+        // first-run setup instead.
+        return null
     }
 
     /**

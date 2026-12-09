@@ -39,6 +39,7 @@ object BrowserCatalog {
         Known("us.spotco.fennec_dos", "Mull", BrowserType.GECKO),
         Known("io.github.forkmaintainers.iceraven", "Iceraven", BrowserType.GECKO),
         Known("org.gnu.icecat", "IceCat", BrowserType.GECKO),
+        Known("com.jhaiian.clint.gecko", "Clint Gecko", BrowserType.GECKO),
         Known("com.android.chrome", "Chrome", BrowserType.CHROMIUM),
         Known("com.chrome.beta", "Chrome Beta", BrowserType.CHROMIUM),
         Known("com.chrome.dev", "Chrome Dev", BrowserType.CHROMIUM),
@@ -120,6 +121,22 @@ object BrowserCatalog {
 
     fun isInstalled(context: Context, pkg: String): Boolean =
         applicationInfo(context.packageManager, pkg) != null
+
+    /**
+     * Chrome for Android deliberately does not load desktop extension
+     * packages. Copying Extensions/ into its profile is harmless, but the
+     * user will never see them in the UI. Say so instead of reporting a
+     * successful extension migration.
+     */
+    private val CHROMIUM_WITHOUT_EXTENSION_UI = setOf(
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.chrome.dev",
+        "com.chrome.canary"
+    )
+
+    fun chromiumExtensionUiAvailable(pkg: String): Boolean =
+        pkg !in CHROMIUM_WITHOUT_EXTENSION_UI
 
     private fun queryWebBrowsers(pm: PackageManager): Set<String> {
         val packages = LinkedHashSet<String>()

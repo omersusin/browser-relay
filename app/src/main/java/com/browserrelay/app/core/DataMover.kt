@@ -35,7 +35,8 @@ class DataMover(private val context: Context) {
             "io.github.nicothin.nicofox",
             "io.github.nicothin.nicofox.debug",
             "io.github.forkmaintainers.iceraven",
-            "org.gnu.icecat"
+            "org.gnu.icecat",
+            "com.jhaiian.clint.gecko"
         )
 
         private val KNOWN_CHROMIUM = setOf(
@@ -143,6 +144,17 @@ class DataMover(private val context: Context) {
             val logLines = mutableListOf<String>()
             val warnings = mutableListOf<String>()
             val errors = mutableListOf<String>()
+
+            if (options.includeExtensions &&
+                dstEngine == BrowserType.CHROMIUM &&
+                !BrowserCatalog.chromiumExtensionUiAvailable(targetPkg)
+            ) {
+                warnings.add(
+                    "Extensions: $targetPkg is Chrome for Android, which does not load desktop " +
+                        "extensions. The files are copied, but no extension will appear in its UI. " +
+                        "Use Bare Browser, Kiwi Browser or another extension-capable Chromium build."
+                )
+            }
             var phase = 0
             var phaseName = ""
 
@@ -174,7 +186,7 @@ class DataMover(private val context: Context) {
             } else if (engine == BrowserType.GECKO) {
                 kotlinPatchGecko(sourcePkg, targetPkg).forEach { if (!it.success) warnings.add(it.message) }
                 if (options.includeExtensions) {
-                    verifyGeckoExtensions(sourcePkg, targetPkg)?.let { warnings.add(it) }
+                    warnings.addAll(verifyGeckoExtensions(sourcePkg, targetPkg))
                 }
                 if (options.copyFirefoxAccount) {
                     repairFirefoxAccount(sourcePkg, targetPkg)?.let { warnings.add(it) }
@@ -373,20 +385,44 @@ class DataMover(private val context: Context) {
     }
 
     /**
-     * Count real extensions after the target has been patched. A source
-     * profile with extensions and an empty target manifest is the failure the
-     * user sees as "extensions did not move"; surface it instead of finishing
-     * with a green result.
+     * Verify the real extensions after the target has been patched. Counting
+     * manifest entries is not enough: a manifest can point at XPI files that
+     * were left behind in the source profile, or it can live in a synthetic
+     * profile the target browser never opens. Compare IDs and package paths so
+     * that failure is visible in the result instead of ending green.
      */
-    private suspend fun verifyGeckoExtensions(srcPkg: String, dstPkg: String): String? {
-        val src = BrowserPaths.geckoProfile(srcPkg) ?: return null
-        val dst = BrowserPaths.geckoProfile(dstPkg) ?: return null
+    private suspend fun verifyGeckoExtensions(srcPkg: String, dstPkg: String): List<String> {
+        val warnings = mutableListOf<String>()
+        val src = BrowserPaths.geckoProfile(srcPkg) ?: return warnings
+        val dst = BrowserPaths.geckoProfile(dstPkg) ?: return warnings
         val source = ExtensionMigrator.collectGecko(src)
-        if (source.isEmpty()) return null
+        if (source.isEmpty()) return warnings
         val target = ExtensionMigrator.collectGecko(dst)
-        if (target.isNotEmpty()) return null
-        return "Extensions: ${source.size} found in the source but none in the target. " +
-            "Open Firefox once and check about:addons; some unsigned add-ons must be enabled again."
+
+        val targetById = target.associateBy { it.id }
+        val missing = source.filter { it.id !in targetById }
+        if (missing.isNotEmpty()) {
+            val names = missing.take(6).joinToString(", ") { it.name }
+            val suffix = if (missing.size > 6) " +${missing.size - 6} more" else ""
+            warnings.add(
+                "Extensions: ${missing.size} of ${source.size} are missing from the target " +
+                    "manifest ($names$suffix). Open the target browser once and check its extensions screen."
+            )
+        }
+
+        val missingPackages = target.filter { ext ->
+            val path = ext.packagePath ?: return@filter false
+            path.startsWith("/") && !BrowserPaths.exists(path)
+        }
+        if (missingPackages.isNotEmpty()) {
+            val names = missingPackages.take(6).joinToString(", ") { it.name }
+            val suffix = if (missingPackages.size > 6) " +${missingPackages.size - 6} more" else ""
+            warnings.add(
+                "Extensions: ${missingPackages.size} target entr(y/ies) point to missing XPI files " +
+                    "($names$suffix). The target profile is probably not the profile the browser opens."
+            )
+        }
+        return warnings
     }
 
     private suspend fun kotlinPatchGecko(srcPkg: String, dstPkg: String): List<JsonPatcher.PatchResult> {
