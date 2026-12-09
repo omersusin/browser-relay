@@ -58,6 +58,8 @@ class DataMover(private val context: Context) {
     private suspend fun detectEngine(pkg: String): BrowserType {
         if (pkg in KNOWN_GECKO) return BrowserType.GECKO
         if (pkg in KNOWN_CHROMIUM) return BrowserType.CHROMIUM
+        val catalogType = BrowserCatalog.typeFor(pkg)
+        if (catalogType != BrowserType.UNKNOWN) return catalogType
 
         try {
             val res = RootHelper.exec(
@@ -184,9 +186,13 @@ class DataMover(private val context: Context) {
 
             val patchFailures = mutableListOf<String>()
             if (exitCode == 0) {
+                emitProgress(onProgress, 6, "Finishing", "Finishing: patching and verifying the target profile...", 96)
                 if (engine == BrowserType.CHROMIUM) {
                     kotlinPatchChromium(sourcePkg, targetPkg).forEach {
                         if (!it.success) patchFailures.add(it.message)
+                    }
+                    if (options.includeExtensions) {
+                        patchFailures.addAll(verifyChromiumExtensions(sourcePkg, targetPkg))
                     }
                 } else if (engine == BrowserType.GECKO) {
                     kotlinPatchGecko(sourcePkg, targetPkg).forEach {
@@ -219,7 +225,10 @@ class DataMover(private val context: Context) {
 
     suspend fun listBackups(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
         try {
-            val res = RootHelper.exec("ls -d ${BrowserPaths.q(WORK_DIR)}/backup_* 2>/dev/null | sort -r")
+            val res = RootHelper.exec(
+                "for d in ${BrowserPaths.q(WORK_DIR)}/backup_*; do " +
+                    "[ -f \"\$d/manifest.txt\" ] && [ -f \"\$d/COMPLETE\" ] && echo \"\$d\"; done | sort -r"
+            )
             val pattern = Regex("""backup_(\d{8})_(\d{6})""")
             res.outputLines.mapNotNull { path ->
                 val match = pattern.find(path) ?: return@mapNotNull null
@@ -442,6 +451,30 @@ class DataMover(private val context: Context) {
             warnings.add(
                 "Extensions: ${missingPackages.size} target entr(y/ies) point to missing XPI files " +
                     "($names$suffix). The target profile is probably not the profile the browser opens."
+            )
+        }
+        return warnings
+    }
+
+    /**
+     * Same-engine Chromium verification, mirroring the Gecko check: compare
+     * installed extension IDs after the copy so missing extensions surface
+     * as Partial instead of a silent Success.
+     */
+    private suspend fun verifyChromiumExtensions(srcPkg: String, dstPkg: String): List<String> {
+        val warnings = mutableListOf<String>()
+        val src = BrowserPaths.chromiumProfile(srcPkg) ?: return warnings
+        val dst = BrowserPaths.chromiumProfile(dstPkg) ?: return warnings
+        val source = ExtensionMigrator.collectChromium(src)
+        if (source.isEmpty()) return warnings
+        val targetIds = ExtensionMigrator.collectChromium(dst).map { it.id }.toSet()
+        val missing = source.filter { it.id !in targetIds }
+        if (missing.isNotEmpty()) {
+            val names = missing.take(6).joinToString(", ") { it.name }
+            val suffix = if (missing.size > 6) " +${missing.size - 6} more" else ""
+            warnings.add(
+                "Extensions: ${missing.size} of ${source.size} are missing from the target " +
+                    "($names$suffix). Open the target browser once and check its extensions screen."
             )
         }
         return warnings

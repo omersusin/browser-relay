@@ -230,7 +230,10 @@ main() {
 
     # Backup
     mkdir -p "${BACKUP_DIR}/target_original_profile" 2>/dev/null
-    cp -rf "$dst_profile/." "${BACKUP_DIR}/target_original_profile/" 2>/dev/null
+    if ! cp -rf "$dst_profile/." "${BACKUP_DIR}/target_original_profile/" 2>/dev/null; then
+        log_error "Target backup failed; migration aborted before changing the target"
+        exit 1
+    fi
     mkdir -p "${BACKUP_DIR}/target_local_state" 2>/dev/null
     cp -f "${dst_base}/Local State" "${BACKUP_DIR}/target_local_state/Local State" 2>/dev/null || true
     save_manifest "$DST" "CHROMIUM" "$dst_profile" "$dst_dd" "$dst_base" "profile"
@@ -365,8 +368,8 @@ main() {
         log_ok "Secure Prefs HMAC cleaned"
     fi
 
-    # ---- PHASE 4 ----
-    log_info "PHASE 4: SQLite PATCHING"
+    # ---- PHASE 5 ----
+    log_info "PHASE 5: SQLite PATCHING"
 
     if [ -n "$SQLITE3_BIN" ]; then
         for db_name in History Cookies "Web Data" "Login Data" Favicons; do
@@ -402,6 +405,10 @@ main() {
     safe_cp "${src_profile}/IndexedDB" "${dst_profile}/IndexedDB" "IndexedDB/"
     safe_cp "${src_profile}/databases" "${dst_profile}/databases" "WebSQL/"
     safe_cp "${src_profile}/Session Storage" "${dst_profile}/Session Storage" "Session Storage/"
+
+    verify_sqlite "${dst_profile}/History" "History"
+    verify_sqlite "${dst_profile}/Network/Cookies" "Network/Cookies"
+    verify_sqlite "${dst_profile}/Cookies" "Cookies"
 
     # ---- PHASE 7 ----
     log_info "PHASE 7: CLEANUP"

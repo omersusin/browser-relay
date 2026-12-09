@@ -194,6 +194,17 @@
             app:iconGravity="textStart" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRetry"
+            style="@style/Widget.BrowserRelay.Button.Outlined"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="2dp"
+            android:text="@string/result_retry"
+            app:icon="@drawable/ic_refresh"
+            app:iconGravity="textStart"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnNewMigration"
             style="@style/Widget.BrowserRelay.Button.Text"
             android:layout_width="match_parent"

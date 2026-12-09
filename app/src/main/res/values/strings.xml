@@ -236,4 +236,6 @@
     <string name="no_browsers_match">No browsers match your search.</string>
     <string name="copy_log">Copy log</string>
     <string name="copied_log">Log copied</string>
+    <string name="result_retry">Retry transfer</string>
+    <string name="restore_wrong_target">This backup belongs to a different browser and cannot be restored here.</string>
 </resources>

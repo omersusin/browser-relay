@@ -1019,14 +1019,38 @@ class CrossEngineMigrator(private val context: Context) {
             appendLine("DATE=${Date()}")
         }
 
-        RootHelper.execMultiple(listOf(
-            "mkdir -p ${BrowserPaths.q(dest)}",
-            "cp -a ${BrowserPaths.q(source)}/. ${BrowserPaths.q(dest)}/ 2>/dev/null || " +
-                "cp -rf ${BrowserPaths.q(source)}/. ${BrowserPaths.q(dest)}/ 2>/dev/null",
-            "cat > ${BrowserPaths.q("$backup/manifest.txt")} <<'EOF'\n$manifest\nEOF"
-        ))
-
-        return if (BrowserPaths.exists(dest)) backup else null
+        val sharedSrc = if (engine == BrowserType.GECKO) {
+            gecko?.let { "${it.dataDir}/shared_prefs" }
+        } else {
+            null
+        }
+        val backupCmd = buildString {
+            append("set -e\n")
+            append("mkdir -p ${BrowserPaths.q(dest)}\n")
+            append(
+                "cp -a ${BrowserPaths.q(source)}/. ${BrowserPaths.q(dest)}/ 2>/dev/null || " +
+                    "cp -rf ${BrowserPaths.q(source)}/. ${BrowserPaths.q(dest)}/\n"
+            )
+            if (sharedSrc != null) {
+                append("mkdir -p ${BrowserPaths.q("$backup/target_shared_prefs")}\n")
+                append(
+                    "cp -a ${BrowserPaths.q(sharedSrc)}/. " +
+                        "${BrowserPaths.q("$backup/target_shared_prefs")}/ 2>/dev/null || " +
+                        "cp -rf ${BrowserPaths.q(sharedSrc)}/. " +
+                        "${BrowserPaths.q("$backup/target_shared_prefs")}/ 2>/dev/null || true\n"
+                )
+            }
+            append("cat > ${BrowserPaths.q("$backup/manifest.txt")} <<'EOF'\n")
+            append(manifest)
+            append("EOF\n")
+            append("touch ${BrowserPaths.q("$backup/COMPLETE")}\n")
+        }
+        val result = RootHelper.exec(backupCmd)
+        if (!result.success) return null
+        val hasFile = RootHelper.exec(
+            "find ${BrowserPaths.q(dest)} -type f 2>/dev/null | head -1"
+        ).stdout.lineSequence().firstOrNull { it.isNotBlank() } != null
+        return if (hasFile) backup else null
     }
 
     /**

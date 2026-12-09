@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.lifecycleScope
 import com.browserrelay.app.core.BrowserCatalog
+import com.browserrelay.app.core.BrowserPaths
 import com.browserrelay.app.core.BrowserInspector
 import com.browserrelay.app.core.DataMover
 import com.browserrelay.app.core.ExtensionMigrator
@@ -49,6 +50,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.shape.MaterialShapes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -86,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     private var extensionJob: Job? = null
     private var migrationJob: Job? = null
     private var accessJob: Job? = null
+    private var tickerJob: Job? = null
+    private var lastStepText: String = ""
     private var migrationWakeLock: PowerManager.WakeLock? = null
 
     private var currentScreen = SCREEN_HOME
@@ -147,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         extensionJob?.cancel()
         migrationJob?.cancel()
         accessJob?.cancel()
+        tickerJob?.cancel()
         if (::b.isInitialized) b.screenProgress.txtLog.removeCallbacks(logFlushRunnable)
         releaseMigrationWakeLock()
         ShizukuShell.release()
@@ -367,6 +372,14 @@ class MainActivity : AppCompatActivity() {
         b.screenHome.btnHistory.setOnClickListener { showHistory() }
         b.screenResult.btnRestore.setOnClickListener { showRestoreDialog() }
         b.screenResult.btnNewMigration.setOnClickListener { showHome() }
+        b.screenResult.btnRetry.setOnClickListener {
+            migratedSource?.let { sourceBrowser = it }
+            migratedTarget?.let { targetBrowser = it }
+            saveSelection()
+            clearPreflight()
+            updateUi()
+            openReview()
+        }
         b.screenResult.btnShareReport.setOnClickListener { shareReport() }
 
         b.screenExtensions.btnExtensionsBack.setOnClickListener { showExtensionsBack() }
@@ -993,12 +1006,25 @@ class MainActivity : AppCompatActivity() {
         resetProgress()
         showScreen(SCREEN_PROGRESS)
 
+        tickerJob?.cancel()
+        tickerJob = lifecycleScope.launch {
+            while (isActive && isMigrating) {
+                delay(1_000)
+                if (isMigrating && currentScreen == SCREEN_PROGRESS &&
+                    lastStepText.isNotBlank()
+                ) {
+                    b.screenProgress.txtProgressStep.text = lastStepText + " · " +
+                        formatDuration(System.currentTimeMillis() - migrationStartedAt)
+                }
+            }
+        }
         migrationJob = lifecycleScope.launch {
             val result = try {
                 mover.migrate(source.packageName, target.packageName, options) { progress ->
                     updateProgress(progress)
                 }
             } catch (e: CancellationException) {
+                releaseMigrationWakeLock()
                 throw e
             } catch (e: Exception) {
                 MigrationResult.Failure(
@@ -1021,7 +1047,9 @@ class MainActivity : AppCompatActivity() {
         b.screenProgress.progressBar.setProgressCompat(0, false)
         b.screenProgress.txtProgressPercent.text = getString(R.string.progress_percent, 0)
         b.screenProgress.txtProgressPhase.text = getString(R.string.progress_preparing)
-        b.screenProgress.txtProgressStep.text = getString(R.string.progress_step, 1, 8)
+        lastStepText = getString(R.string.progress_step, 1, 8)
+        b.screenProgress.txtProgressStep.text = lastStepText
+        b.screenProgress.txtProgressStep.visibility = View.VISIBLE
         b.screenProgress.txtProgressDetail.text = getString(R.string.progress_subtitle)
     }
 
@@ -1037,6 +1065,9 @@ class MainActivity : AppCompatActivity() {
             progress.phase.coerceIn(0, 7) + 1,
             8
         )
+        lastStepText = stepText
+        b.screenProgress.txtProgressStep.visibility =
+            if (progress.phaseName.isBlank()) View.GONE else View.VISIBLE
         b.screenProgress.txtProgressStep.text = if (migrationStartedAt > 0) {
             stepText + " · " + formatDuration(System.currentTimeMillis() - migrationStartedAt)
         } else {
@@ -1087,6 +1118,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishMigration(result: MigrationResult) {
+        tickerJob?.cancel()
         releaseMigrationWakeLock()
         if (isFinishing || isDestroyed) return
         lastResult = result
@@ -1124,8 +1156,15 @@ class MainActivity : AppCompatActivity() {
                     append(summary.take(600))
                 }
             }
-            is MigrationResult.Partial -> getString(R.string.result_partial_desc) +
-                "\n\n" + r.message
+            is MigrationResult.Partial -> buildString {
+                append(getString(R.string.result_partial_desc))
+                append("\n\n")
+                append(r.message)
+                if (r.successItems.isNotEmpty()) {
+                    append("\n\n")
+                    append(r.successItems.joinToString("\n"))
+                }
+            }
             is MigrationResult.Failure -> getString(R.string.result_failure_desc) +
                 "\n\n" + r.error
             is MigrationResult.Progress -> getString(R.string.result_success_desc)
@@ -1152,8 +1191,40 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.result_open_target)
         }
         b.screenResult.btnOpenTarget.isEnabled = target != null
+        b.screenResult.btnRetry.visibility =
+            if ((result is MigrationResult.Failure || result is MigrationResult.Partial) &&
+                source != null && target != null
+            ) View.VISIBLE else View.GONE
         updateResultExtensionButtons()
         showScreen(SCREEN_RESULT)
+        updateResultBackupInfo()
+    }
+
+    private fun updateResultBackupInfo() {
+        val expected = migratedTarget?.packageName ?: targetBrowser?.packageName ?: return
+        lifecycleScope.launch {
+            val backups = mover.listBackups()
+            for ((path, _) in backups.take(5)) {
+                if (backupTargetPackage(path) == expected) {
+                    val current = b.screenResult.txtResultDesc.text.toString()
+                    val line = getString(R.string.result_backup, path)
+                    if (!current.contains(line)) {
+                        b.screenResult.txtResultDesc.text = current + "\n\n" + line
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private suspend fun backupTargetPackage(path: String): String? {
+        val r = RootHelper.exec(
+            "cat ${BrowserPaths.q("$path/manifest.txt")} 2>/dev/null"
+        )
+        if (!r.success) return null
+        return r.stdout.lineSequence()
+            .firstOrNull { it.startsWith("TARGET_PACKAGE=") }
+            ?.substringAfter('=')?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun applyResultShape(result: MigrationResult) {
@@ -1232,12 +1303,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun formatDuration(millis: Long): String {
         val totalSeconds = (millis / 1000).coerceAtLeast(0)
-        val minutes = totalSeconds / 60
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
         val seconds = totalSeconds % 60
-        return if (minutes > 0) {
-            String.format(Locale.getDefault(), "%d:%02d", minutes, seconds)
-        } else {
-            String.format(Locale.getDefault(), "%ds", seconds)
+        return when {
+            hours > 0 -> String.format(Locale.getDefault(), "%d:%02d:%02d", hours, minutes, seconds)
+            minutes > 0 -> String.format(Locale.getDefault(), "%d:%02d", minutes, seconds)
+            else -> String.format(Locale.getDefault(), "%ds", seconds)
         }
     }
 
@@ -1555,9 +1627,26 @@ class MainActivity : AppCompatActivity() {
                 toast(getString(R.string.no_backup))
                 return@launch
             }
+            val manifestTarget = backupTargetPackage(latest.first)
+            val expected = migratedTarget?.packageName ?: targetBrowser?.packageName
+            if (expected != null && !manifestTarget.isNullOrBlank() &&
+                manifestTarget != expected
+            ) {
+                toast(getString(R.string.restore_wrong_target))
+                return@launch
+            }
+            val detail = buildString {
+                append(getString(R.string.restore_msg, latest.first))
+                if (!manifestTarget.isNullOrBlank()) {
+                    append("\n")
+                    append(manifestTarget)
+                    append(" · ")
+                    append(latest.second)
+                }
+            }
             MaterialAlertDialogBuilder(this@MainActivity)
                 .setTitle(R.string.restore_title)
-                .setMessage(getString(R.string.restore_msg, latest.first))
+                .setMessage(detail)
                 .setPositiveButton(R.string.restore) { _, _ ->
                     restoreBackup(latest.first)
                 }

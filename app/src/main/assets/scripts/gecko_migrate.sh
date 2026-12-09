@@ -669,7 +669,10 @@ main() {
     # Backup
     log_info "Backing up target..."
     mkdir -p "${BACKUP_DIR}/target_files" 2>/dev/null
-    cp -rf "$dst_files/." "${BACKUP_DIR}/target_files/" 2>/dev/null
+    if ! cp -rf "$dst_files/." "${BACKUP_DIR}/target_files/" 2>/dev/null; then
+        log_error "Target backup failed; migration aborted before changing the target"
+        exit 1
+    fi
     mkdir -p "${BACKUP_DIR}/target_shared_prefs" 2>/dev/null
     cp -rf "${dst_dd}/shared_prefs/." "${BACKUP_DIR}/target_shared_prefs/" 2>/dev/null || true
     save_manifest "$DST" "GECKO" "$dst_profile" "$dst_dd" "" "files"
@@ -1137,6 +1140,8 @@ PREFEOF
             fi
         done
     done
+    verify_sqlite "${G_DST_DB_DIR}/places.sqlite" "places.sqlite"
+    verify_sqlite "${dst_profile}/cookies.sqlite" "cookies.sqlite"
     rm -f  "${dst_profile}/addonStartup.json.lz4" 2>/dev/null
     rm -rf "${dst_profile}/startupCache" 2>/dev/null
     rm -f  "${dst_profile}/compatibility.ini" 2>/dev/null

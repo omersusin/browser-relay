@@ -281,6 +281,20 @@ copy_db_with_sidecars() {
     done
 }
 
+# Post-copy SQLite integrity spot-check. Warn-only: a warning flows into
+# the result screen, but a pre-existing target issue must not fail a copy
+# that itself succeeded. No-op without a sqlite3 binary.
+verify_sqlite() {
+    local path="$1" desc="$2"
+    [ -n "$SQLITE3_BIN" ] && [ -f "$path" ] || return 0
+    local out
+    out=$("$SQLITE3_BIN" "$path" "PRAGMA quick_check;" 2>/dev/null | head -1)
+    case "$out" in
+        ok) log_ok "SQLite quick_check ok: $desc" ;;
+        *) log_warn "SQLite quick_check failed: $desc (${out:-no output})" ;;
+    esac
+}
+
 # ============================================================
 #  PERMISSIONS
 # ============================================================
@@ -290,11 +304,16 @@ fix_perms() {
         log_error "Failed to fix permissions: $path"
         return 1
     fi
-    chown -R "${uid}:${uid}" "$path" 2>/dev/null
-    find "$path" -type d -exec chmod 700 {} \; 2>/dev/null
-    find "$path" -type f -exec chmod 600 {} \; 2>/dev/null
+    local rc=0
+    chown -R "${uid}:${uid}" "$path" 2>/dev/null || rc=1
+    find "$path" -type d -exec chmod 700 {} \; 2>/dev/null || rc=1
+    find "$path" -type f -exec chmod 600 {} \; 2>/dev/null || rc=1
     if command -v restorecon >/dev/null 2>&1; then
-        restorecon -RF "$path" 2>/dev/null
+        restorecon -RF "$path" 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ]; then
+        log_warn "Permissions could not be fully restored: $path"
+        return 1
     fi
     log_ok "Permissions fixed: $path"
 }
@@ -310,6 +329,9 @@ save_manifest() {
         local data_dir="${4:-}"
         local base_dir="${5:-}"
         local kind="${6:-profile}"
+        local payload_files payload_bytes
+        payload_files=$(find "${BACKUP_DIR}" -type f 2>/dev/null | wc -l)
+        payload_bytes=$(du -sb "${BACKUP_DIR}" 2>/dev/null | awk '{print $1}')
         cat > "${BACKUP_DIR}/manifest.txt" << MFEOF
 TARGET=$target
 TARGET_PACKAGE=$target
@@ -321,8 +343,11 @@ TARGET_DATA_DIR=$data_dir
 BASE_DIR=$base_dir
 TARGET_BASE=$base_dir
 BACKUP_KIND=$kind
+PAYLOAD_FILES=$payload_files
+PAYLOAD_BYTES=$payload_bytes
 DATE=$(date)
 MFEOF
+        touch "${BACKUP_DIR}/COMPLETE" 2>/dev/null || true
     fi
 }
 
@@ -377,12 +402,31 @@ perform_rollback() {
 
     log_info "Restoring $target_pkg from $restore_from"
     stop_pkg "$target_pkg"
-    rm -rf "$restore_to" 2>/dev/null
-    mkdir -p "$restore_to" 2>/dev/null
-    if ! cp -rf "${restore_from}/." "${restore_to}/" 2>/dev/null; then
-        log_error "Could not copy backup back to $restore_to"
+    # Stage beside the destination and swap only on success, so a failed
+    # or interrupted copy never leaves the target gutted.
+    local stage="${restore_to}.trestle-stage"
+    local old_dir="${restore_to}.trestle-old"
+    rm -rf "$stage" "$old_dir" 2>/dev/null
+    mkdir -p "$stage" 2>/dev/null
+    if ! cp -rf "${restore_from}/." "${stage}/" 2>/dev/null; then
+        rm -rf "$stage" 2>/dev/null
+        log_error "Could not stage backup payload for $restore_to"
         return 1
     fi
+    if [ -e "$restore_to" ]; then
+        mv "$restore_to" "$old_dir" 2>/dev/null || {
+            rm -rf "$stage" 2>/dev/null
+            log_error "Could not set aside current profile at $restore_to"
+            return 1
+        }
+    fi
+    if ! mv "$stage" "$restore_to" 2>/dev/null; then
+        [ -e "$old_dir" ] && mv "$old_dir" "$restore_to" 2>/dev/null
+        rm -rf "$stage" 2>/dev/null
+        log_error "Could not install restored profile at $restore_to"
+        return 1
+    fi
+    rm -rf "$old_dir" 2>/dev/null
 
     if [ "$engine" = "GECKO" ] || [ "$backup_kind" = "files" ]; then
         if [ -d "${backup_dir}/target_shared_prefs" ] && [ -n "$target_data_dir" ]; then
@@ -401,19 +445,24 @@ perform_rollback() {
         fi
     fi
 
-    local uid
+    local uid perm_failed=0
     uid=$(get_uid "$target_pkg")
     if [ -n "$uid" ]; then
-        fix_perms "$restore_to" "$uid"
+        fix_perms "$restore_to" "$uid" || perm_failed=1
         if [ "$engine" = "GECKO" ] || [ "$backup_kind" = "files" ]; then
             [ -d "${target_data_dir}/shared_prefs" ] && \
-                fix_perms "${target_data_dir}/shared_prefs" "$uid"
+                fix_perms "${target_data_dir}/shared_prefs" "$uid" || perm_failed=1
         elif [ -n "$target_base" ] && [ -f "${target_base}/Local State" ]; then
-            chown "${uid}:${uid}" "${target_base}/Local State" 2>/dev/null
-            chmod 600 "${target_base}/Local State" 2>/dev/null
+            chown "${uid}:${uid}" "${target_base}/Local State" 2>/dev/null || perm_failed=1
+            chmod 600 "${target_base}/Local State" 2>/dev/null || perm_failed=1
         fi
     else
         log_warn "Could not determine UID for $target_pkg; permissions not changed"
+        perm_failed=1
+    fi
+    if [ "$perm_failed" -ne 0 ]; then
+        log_warn "Rollback copied the backup but permissions need attention"
+        return 1
     fi
     log_ok "Rollback completed for $target_pkg"
     return 0

@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.browserrelay.app"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.browserrelay.app"
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 34
         versionCode = 23
         versionName = "2.4.0"
     }

@@ -40,6 +40,8 @@ object BrowserCatalog {
         Known("io.github.forkmaintainers.iceraven", "Iceraven", BrowserType.GECKO),
         Known("org.gnu.icecat", "IceCat", BrowserType.GECKO),
         Known("com.jhaiian.clint.gecko", "Clint Gecko", BrowserType.GECKO),
+        Known("io.github.nicothin.nicofox", "NicoFox", BrowserType.GECKO),
+        Known("io.github.nicothin.nicofox.debug", "NicoFox Debug", BrowserType.GECKO),
         Known("com.android.chrome", "Chrome", BrowserType.CHROMIUM),
         Known("com.chrome.beta", "Chrome Beta", BrowserType.CHROMIUM),
         Known("com.chrome.dev", "Chrome Dev", BrowserType.CHROMIUM),
@@ -165,7 +167,7 @@ object BrowserCatalog {
         val value = "$pkg $label".lowercase(Locale.ROOT)
         val gecko = listOf(
             "firefox", "mozilla", "gecko", "fennec", "mull", "iceraven",
-            "tor browser", "icecat", "klar", "focus"
+            "tor browser", "icecat", "klar", "focus", "nicofox"
         )
         val chromium = listOf(
             "chrom", "helium", "titanium", "brave", "chrome", "edge",

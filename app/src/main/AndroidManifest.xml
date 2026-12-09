@@ -20,6 +20,8 @@
         <package android:name="io.github.forkmaintainers.iceraven" />
         <package android:name="org.gnu.icecat" />
         <package android:name="com.jhaiian.clint.gecko" />
+        <package android:name="io.github.nicothin.nicofox" />
+        <package android:name="io.github.nicothin.nicofox.debug" />
         <package android:name="com.android.chrome" />
         <package android:name="com.chrome.beta" />
         <package android:name="com.chrome.dev" />

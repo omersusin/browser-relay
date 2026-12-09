@@ -322,7 +322,7 @@ internal object ExtensionBridge {
 
             if (!BrowserPaths.exists("$targetDir/CURRENT")) {
                 return ImportResult(
-                    targetId, targetName, imported, source,
+                    targetId, targetName, 0, source,
                     warning = "Chromium did not create a readable LevelDB; values were not saved."
                 )
             }

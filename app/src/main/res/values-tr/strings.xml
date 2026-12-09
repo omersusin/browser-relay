@@ -236,4 +236,6 @@
     <string name="no_browsers_match">Aramanızla eşleşen tarayıcı yok.</string>
     <string name="copy_log">Günlüğü kopyala</string>
     <string name="copied_log">Günlük kopyalandı</string>
+    <string name="result_retry">Aktarımı tekrar dene</string>
+    <string name="restore_wrong_target">Bu yedek farklı bir tarayıcıya ait ve buraya geri yüklenemez.</string>
 </resources>
