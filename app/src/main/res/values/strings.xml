@@ -232,4 +232,8 @@
     <string name="history_partial">Partial</string>
     <string name="history_failed">Failed</string>
     <string name="browser_selected">selected</string>
+    <string name="search_browsers">Search browsers</string>
+    <string name="no_browsers_match">No browsers match your search.</string>
+    <string name="copy_log">Copy log</string>
+    <string name="copied_log">Log copied</string>
 </resources>

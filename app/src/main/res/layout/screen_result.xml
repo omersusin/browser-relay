@@ -33,6 +33,7 @@
 
         <TextView
             android:id="@+id/txtResultTitle"
+            android:accessibilityHeading="true"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
@@ -158,6 +159,16 @@
             android:layout_height="52dp"
             android:layout_marginTop="10dp"
             android:text="@string/result_log"
+            app:icon="@drawable/ic_description"
+            app:iconGravity="textStart" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnCopyLog"
+            style="@style/Widget.BrowserRelay.Button.Text"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="2dp"
+            android:text="@string/copy_log"
             app:icon="@drawable/ic_description"
             app:iconGravity="textStart" />
 

@@ -67,6 +67,7 @@
 
         <TextView
             android:id="@+id/txtHomeTitle"
+            android:accessibilityHeading="true"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
@@ -640,6 +641,16 @@
             android:layout_height="56dp"
             android:layout_marginTop="22dp"
             android:text="@string/review_transfer" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnHistory"
+            style="@style/Widget.BrowserRelay.Button.Text"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="4dp"
+            android:text="@string/history_title"
+            app:icon="@drawable/ic_history"
+            app:iconGravity="textStart" />
 
         <TextView
             android:layout_width="match_parent"

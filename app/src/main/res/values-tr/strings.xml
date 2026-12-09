@@ -232,4 +232,8 @@
     <string name="history_partial">Kısmi</string>
     <string name="history_failed">Başarısız</string>
     <string name="browser_selected">seçili</string>
+    <string name="search_browsers">Tarayıcı ara</string>
+    <string name="no_browsers_match">Aramanızla eşleşen tarayıcı yok.</string>
+    <string name="copy_log">Günlüğü kopyala</string>
+    <string name="copied_log">Günlük kopyalandı</string>
 </resources>

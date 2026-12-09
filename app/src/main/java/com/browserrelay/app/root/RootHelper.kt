@@ -51,6 +51,8 @@ object RootHelper {
 
     @Volatile private var suChecked: Boolean? = null
     @Volatile private var suGeneration: Int = 0
+    @Volatile private var enterGlobalNs: String = ENTER_GLOBAL_NS
+    @Volatile private var globalNsProbed: Boolean = false
 
     /** Shell-quote a value for safe use as one argv token in `sh -c`. */
     fun shellQuote(value: String): String =
@@ -60,6 +62,8 @@ object RootHelper {
     fun invalidateRootCache() {
         suGeneration++
         suChecked = null
+        globalNsProbed = false
+        enterGlobalNs = ENTER_GLOBAL_NS
     }
 
     suspend fun checkRoot(): Boolean = withContext(Dispatchers.IO) {
@@ -85,6 +89,18 @@ object RootHelper {
         suChecked?.let { return@withContext it }
         val generation = suGeneration
         val result = try {
+            if (!globalNsProbed) {
+                val probe = runSuCaptured(
+                    "command -v nsenter >/dev/null 2>&1 && " +
+                        "nsenter -t 1 -m -- /system/bin/true >/dev/null 2>&1 && " +
+                        "echo TRESTLE_NS_OK || true",
+                    10_000L
+                )
+                if (probe.exitCode == 0) {
+                    enterGlobalNs = if (probe.stdout.contains("TRESTLE_NS_OK")) ENTER_GLOBAL_NS else ""
+                    globalNsProbed = true
+                }
+            }
             val r = runSuCaptured("id", 10_000L)
             r.exitCode == 0 && r.stdout.contains("uid=0")
         } catch (e: CancellationException) {
@@ -208,7 +224,7 @@ object RootHelper {
                 }
 
                 val os = DataOutputStream(p.outputStream)
-                os.writeBytes("$ENTER_GLOBAL_NS\n")
+                if (enterGlobalNs.isNotBlank()) os.writeBytes("$enterGlobalNs\n")
                 os.writeBytes("$command\nexit\n")
                 os.flush()
                 os.close()
@@ -279,7 +295,7 @@ object RootHelper {
             }
 
             val os = DataOutputStream(p.outputStream)
-            os.writeBytes("$ENTER_GLOBAL_NS\n")
+            if (enterGlobalNs.isNotBlank()) os.writeBytes("$enterGlobalNs\n")
             os.writeBytes("$command\nexit\n")
             os.flush()
             os.close()

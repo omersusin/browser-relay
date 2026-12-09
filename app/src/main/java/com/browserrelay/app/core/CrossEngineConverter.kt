@@ -407,6 +407,13 @@ internal object CrossEngineConverter {
                 db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)")
             } catch (_: Exception) {
             }
+            if (!sqliteQuickCheck(db)) {
+                return ConversionResult(
+                    false,
+                    "Imported data failed the Firefox places integrity check. " +
+                        "Restore the target backup and retry."
+                )
+            }
 
             return ConversionResult(
                 true,
@@ -697,6 +704,13 @@ internal object CrossEngineConverter {
             try {
                 db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)")
             } catch (_: Exception) {
+            }
+            if (!sqliteQuickCheck(db)) {
+                return ConversionResult(
+                    false,
+                    "Imported data failed the Chromium History integrity check. " +
+                        "Restore the target backup and retry."
+                )
             }
 
             return ConversionResult(
@@ -1141,10 +1155,12 @@ internal object CrossEngineConverter {
                 db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)")
             } catch (_: Exception) {
             }
+            val integrityNote = if (sqliteQuickCheck(db)) "" else
+                " Warning: cookie database integrity check failed."
             return CookieImportResult(
                 imported, skipped,
                 "Imported $imported cookie(s) into Firefox" +
-                    if (skipped > 0) " ($skipped skipped)." else "."
+                    (if (skipped > 0) " ($skipped skipped)." else ".") + integrityNote
             )
         } finally {
             db.close()
@@ -1239,14 +1255,24 @@ internal object CrossEngineConverter {
                 db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)")
             } catch (_: Exception) {
             }
+            val integrityNote = if (sqliteQuickCheck(db)) "" else
+                " Warning: cookie database integrity check failed."
             return CookieImportResult(
                 imported, skipped,
                 "Imported $imported cookie(s) into Chrome" +
-                    if (skipped > 0) " ($skipped skipped)." else "."
+                    (if (skipped > 0) " ($skipped skipped)." else ".") + integrityNote
             )
         } finally {
             db.close()
         }
+    }
+
+    private fun sqliteQuickCheck(db: SQLiteDatabase): Boolean = try {
+        db.rawQuery("PRAGMA quick_check", null).use { c ->
+            c.moveToFirst() && !c.isNull(0) && c.getString(0) == "ok"
+        }
+    } catch (_: Exception) {
+        false
     }
 
     private fun isUsableCookie(cookie: SourceCookie, nowSeconds: Long): Boolean {

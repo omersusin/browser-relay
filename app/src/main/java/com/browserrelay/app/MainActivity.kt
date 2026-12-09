@@ -1,5 +1,11 @@
 package com.browserrelay.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.net.Uri
@@ -80,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private var extensionJob: Job? = null
     private var migrationJob: Job? = null
     private var accessJob: Job? = null
+    private var migrationWakeLock: PowerManager.WakeLock? = null
 
     private var currentScreen = SCREEN_HOME
     private var extensionsFromResult = false
@@ -141,6 +148,7 @@ class MainActivity : AppCompatActivity() {
         migrationJob?.cancel()
         accessJob?.cancel()
         if (::b.isInitialized) b.screenProgress.txtLog.removeCallbacks(logFlushRunnable)
+        releaseMigrationWakeLock()
         ShizukuShell.release()
         super.onDestroy()
     }
@@ -169,14 +177,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun showScreen(index: Int, forward: Boolean = true) {
         if (index == currentScreen) return
-        b.screenFlipper.setInAnimation(
-            this,
-            if (forward) R.anim.slide_in_right else R.anim.slide_in_left
-        )
-        b.screenFlipper.setOutAnimation(
-            this,
-            if (forward) R.anim.slide_out_left else R.anim.slide_out_right
-        )
+        val reducedMotion = runCatching {
+            Settings.Global.getFloat(
+                contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f
+            ) == 0f
+        }.getOrDefault(false)
+        if (reducedMotion) {
+            b.screenFlipper.inAnimation = null
+            b.screenFlipper.outAnimation = null
+        } else {
+            b.screenFlipper.setInAnimation(
+                this,
+                if (forward) R.anim.slide_in_right else R.anim.slide_in_left
+            )
+            b.screenFlipper.setOutAnimation(
+                this,
+                if (forward) R.anim.slide_out_left else R.anim.slide_out_right
+            )
+        }
         b.screenFlipper.displayedChild = index
         currentScreen = index
     }
@@ -345,6 +363,8 @@ class MainActivity : AppCompatActivity() {
         b.screenResult.btnViewExtensions.setOnClickListener { openExtensions() }
         b.screenResult.btnOpenTarget.setOnClickListener { openTargetBrowser() }
         b.screenResult.btnResultLog.setOnClickListener { showLogDialog() }
+        b.screenResult.btnCopyLog.setOnClickListener { copyLogToClipboard() }
+        b.screenHome.btnHistory.setOnClickListener { showHistory() }
         b.screenResult.btnRestore.setOnClickListener { showRestoreDialog() }
         b.screenResult.btnNewMigration.setOnClickListener { showHome() }
         b.screenResult.btnShareReport.setOnClickListener { shareReport() }
@@ -599,15 +619,29 @@ class MainActivity : AppCompatActivity() {
         )
 
         val selected = if (isSource) sourceBrowser else targetBrowser
-        if (installedBrowsers.isEmpty()) {
-            binding.layoutBrowserList.addView(TextView(this).apply {
-                text = getString(R.string.no_installed_browsers)
-                setTextColor(cOnSurfaceVariant)
-                textSize = 13f
-                setPadding(8, 16, 8, 16)
-            })
-        } else {
-            installedBrowsers.forEach { browser ->
+
+        fun renderBrowsers(query: String) {
+            binding.layoutBrowserList.removeAllViews()
+            val q = query.trim().lowercase(Locale.ROOT)
+            val filtered = installedBrowsers.filter { browser ->
+                q.isEmpty() ||
+                    browser.label.lowercase(Locale.ROOT).contains(q) ||
+                    browser.packageName.lowercase(Locale.ROOT).contains(q) ||
+                    engineLabel(browser.type).lowercase(Locale.ROOT).contains(q)
+            }
+            if (filtered.isEmpty()) {
+                binding.layoutBrowserList.addView(TextView(this).apply {
+                    text = getString(
+                        if (installedBrowsers.isEmpty()) R.string.no_installed_browsers
+                        else R.string.no_browsers_match
+                    )
+                    setTextColor(cOnSurfaceVariant)
+                    textSize = 13f
+                    setPadding(8, 16, 8, 16)
+                })
+                return
+            }
+            filtered.forEach { browser ->
                 val item = ItemBrowserBinding.inflate(
                     layoutInflater,
                     binding.layoutBrowserList,
@@ -646,6 +680,15 @@ class MainActivity : AppCompatActivity() {
                 binding.layoutBrowserList.addView(item.root)
             }
         }
+
+        renderBrowsers("")
+        binding.etBrowserSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                renderBrowsers(s?.toString().orEmpty())
+            }
+        })
 
         binding.btnAddCustom.setOnClickListener {
             val pkg = binding.etCustomPackage.text?.toString()?.trim().orEmpty()
@@ -945,6 +988,7 @@ class MainActivity : AppCompatActivity() {
         migratedTarget = target
         migrationStartedAt = System.currentTimeMillis()
         isMigrating = true
+        acquireMigrationWakeLock()
         updateStartButton()
         resetProgress()
         showScreen(SCREEN_PROGRESS)
@@ -988,11 +1032,16 @@ class MainActivity : AppCompatActivity() {
         b.screenProgress.txtProgressPhase.text = progress.phaseName.ifBlank {
             getString(R.string.progress_writing)
         }
-        b.screenProgress.txtProgressStep.text = getString(
+        val stepText = getString(
             R.string.progress_step,
             progress.phase.coerceIn(0, 7) + 1,
             8
         )
+        b.screenProgress.txtProgressStep.text = if (migrationStartedAt > 0) {
+            stepText + " · " + formatDuration(System.currentTimeMillis() - migrationStartedAt)
+        } else {
+            stepText
+        }
         val detail = progress.detail.trim()
         if (detail.isNotBlank()) {
             b.screenProgress.txtProgressDetail.text = detail.take(220)
@@ -1038,6 +1087,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishMigration(result: MigrationResult) {
+        releaseMigrationWakeLock()
         if (isFinishing || isDestroyed) return
         lastResult = result
         saveHistory(result)
@@ -1546,6 +1596,40 @@ class MainActivity : AppCompatActivity() {
             logFlushScheduled = false
             flushLog()
         }
+    }
+
+    private fun acquireMigrationWakeLock() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+            migrationWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "BrowserRelay:migration"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(30 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+            migrationWakeLock = null
+        }
+    }
+
+    private fun releaseMigrationWakeLock() {
+        try {
+            if (migrationWakeLock?.isHeld == true) migrationWakeLock?.release()
+        } catch (_: Exception) {
+        } finally {
+            migrationWakeLock = null
+        }
+    }
+
+    private fun copyLogToClipboard() {
+        val text = logBuilder.toString().takeLast(24_000)
+        if (text.isBlank()) {
+            toast(getString(R.string.progress_subtitle))
+            return
+        }
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Trestle log", text))
+        toast(getString(R.string.copied_log))
     }
 
     private fun toast(message: String) {
