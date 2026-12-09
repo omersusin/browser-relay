@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.browserrelay.app"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.browserrelay.app"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 23
-        versionName = "2.4.0"
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 24
+        versionName = "2.5.0"
     }
 
     signingConfigs {
