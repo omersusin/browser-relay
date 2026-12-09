@@ -85,6 +85,9 @@ gecko_set_pref_bool() {
         # without -E, and a failed patch would leave the UI showing signed out.
         sed -i "s#name=\"${key}\" value=\"[^\"]*\"#name=\"${key}\" value=\"${value}\"#" \
             "$file" 2>/dev/null || true
+    elif grep -q '<map */>' "$file" 2>/dev/null; then
+        sed -i "s#<map */>#<map>\n    <boolean name=\"${key}\" value=\"${value}\" />\n</map>#" \
+            "$file" 2>/dev/null || true
     else
         sed -i "s#</map>#    <boolean name=\"${key}\" value=\"${value}\" />\n</map>#" \
             "$file" 2>/dev/null || true
@@ -95,6 +98,22 @@ gecko_pref_has_true() {
     local file="$1" key="$2"
     [ -f "$file" ] || return 1
     grep -Eq "<boolean name=\"${key}\" value=\"true\" ?/>" "$file" 2>/dev/null
+}
+
+# Firefox-family targets can read the source package's settings file after a
+# rename. Third-party Gecko forks (for example Clint Gecko) have their own
+# settings keys and their own first-run state; copying a Fenix settings file
+# over them wipes setup_complete, profile_ext_* and toolbar preferences.
+is_firefox_family_target() {
+    case "$1" in
+        org.mozilla.firefox|org.mozilla.firefox_beta|org.mozilla.firefox_nightly|\
+        org.mozilla.fenix|org.mozilla.fenix.nightly|org.mozilla.focus|org.mozilla.klar|\
+        org.mozilla.fennec_fdroid|org.torproject.torbrowser|\
+        org.torproject.torbrowser_alpha|us.spotco.fennec_dos)
+            return 0
+            ;;
+    esac
+    return 1
 }
 
 cleanup_fxa_temp() {
@@ -405,6 +424,40 @@ find_gecko_profile() {
     return 1
 }
 
+# Mark a fresh Clint install as set up before launching it to create its
+# profile. SetupActivity never initializes GeckoRuntime, so without this the
+# browser can stay on the intro screen and MainActivity will not open the
+# migrated profile on the next launch.
+clint_skip_setup() {
+    local pkg="$1"
+    [ "$pkg" = "com.jhaiian.clint.gecko" ] || return 0
+    [ -n "$G_DATA_DIR" ] || return 0
+    local sp="${G_DATA_DIR}/shared_prefs"
+    local f="${sp}/${pkg}_preferences.xml"
+    mkdir -p "$sp" 2>/dev/null
+
+    if [ ! -f "$f" ]; then
+        cat > "$f" <<'PREFEOF'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <boolean name="setup_complete" value="true" />
+    <boolean name="setup_notifications_asked" value="true" />
+</map>
+PREFEOF
+        log_ok "Created Clint settings and skipped first-run setup"
+    else
+        gecko_set_pref_bool "$f" "setup_complete" "true"
+        gecko_set_pref_bool "$f" "setup_notifications_asked" "true"
+        log_ok "Skipped Clint first-run setup"
+    fi
+
+    local uid
+    uid=$(get_uid "$pkg" 2>/dev/null)
+    if [ -n "$uid" ]; then
+        fix_perms "$sp" "$uid"
+    fi
+}
+
 ensure_dst_profile() {
     local pkg="$1"
 
@@ -417,6 +470,7 @@ ensure_dst_profile() {
         log_warn "Target profile exists but the browser has not initialized it: $G_PROFILE"
     fi
 
+    clint_skip_setup "$pkg"
     log_info "Target profile missing or not initialized, starting browser..."
     local attempt=1
     while [ "$attempt" -le 3 ]; do
@@ -483,6 +537,18 @@ reset_clint_extension_gate() {
     done
 }
 
+# A fresh Clint install normally blocks on SetupActivity. Trestle may have
+# launched it once to create the Gecko profile, so the setup_complete flag can
+# still be false when the migration finishes. Preserve the target's existing
+# settings file and mark setup complete so the next launch opens MainActivity,
+# where GeckoRuntime and the migrated profile are actually used.
+prepare_clint_target() {
+    clint_skip_setup "$DST"
+    if [ "$MIGRATE_EXTENSIONS" = "1" ]; then
+        reset_clint_extension_gate
+    fi
+}
+
 # ============================================================
 #  MAIN FLOW
 # ============================================================
@@ -493,7 +559,7 @@ main() {
     trap 'export_log; cleanup_fxa_temp' EXIT
 
     log_info "============================================"
-    log_info "  Gecko Migration v8 (Fenix compatible)"
+    log_info "  Gecko Migration v9 (Fenix compatible)"
     log_info "  Source: $SRC"
     log_info "  Target: $DST"
     log_info "  Options: account=$MIGRATE_ACCOUNT extensions=$MIGRATE_EXTENSIONS tabs=$MIGRATE_TABS"
@@ -858,7 +924,6 @@ main() {
     if [ "$src_ext_n" -gt 0 ] && [ "$dst_ext_n" -eq 0 ]; then
         log_warn "Source has $src_ext_n extension entries but the target manifest is empty; open Firefox once and check about:addons"
     fi
-    reset_clint_extension_gate
     else
         log_info "Extension migration disabled; target extensions preserved"
     fi
@@ -952,9 +1017,13 @@ main() {
                     ;;
                 "${SRC}_preferences.xml")
                     # Older Firefox builds name the settings file after the
-                    # package. Rename it, otherwise the target never reads it.
-                    if [ "$account_transferable" = "1" ]; then
+                    # package. Rename it only for Firefox-family targets: a
+                    # third-party Gecko fork has different settings keys and
+                    # would lose setup_complete/profile_ext_* if overwritten.
+                    if [ "$account_transferable" = "1" ] && is_firefox_family_target "$DST"; then
                         safe_cp "$f" "${dst_sp}/${DST}_preferences.xml" "settings (renamed)"
+                    else
+                        log_info "Keeping target settings ($DST)"
                     fi
                     continue
                     ;;
@@ -1041,6 +1110,8 @@ PREFEOF
     safe_cp "${src_files}/datastore" "${dst_files}/datastore" "datastore/"
     safe_cp "${src_files}/mozac.feature.recentlyclosed" "${dst_files}/mozac.feature.recentlyclosed" "recently closed"
 
+    prepare_clint_target
+
     # ==== PHASE 6: Package Name Patching ====
     log_info "PHASE 6: PACKAGE NAME PATCHING"
     if [ -d "$dst_sp" ] && [ "$SRC" != "$DST" ]; then
@@ -1079,7 +1150,7 @@ PREFEOF
     fi
 
     stop_pkg "$DST"
-    log_ok "GECKO MIGRATION COMPLETED! (v8)"
+    log_ok "GECKO MIGRATION COMPLETED! (v9)"
 }
 
 if [ -z "$SRC" ] || [ -z "$DST" ]; then
