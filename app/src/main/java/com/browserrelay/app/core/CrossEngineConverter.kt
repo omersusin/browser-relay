@@ -18,6 +18,11 @@ import java.util.UUID
 internal object CrossEngineConverter {
 
     private const val CHROME_EPOCH_OFFSET = 11_644_473_600_000_000L
+    private const val CHROME_EPOCH_MILLIS = 11_644_473_600_000L
+    private const val UNIX_MICROSECOND_MIN = 100_000_000_000_000L
+    private const val UNIX_MILLISECOND_MIN = 100_000_000_000L
+    private const val CHROME_MICROSECOND_MIN = 10_000_000_000_000_000L
+    private const val CHROME_MILLISECOND_MIN = 10_000_000_000_000L
 
     // ------------------------------------------------------------------
     //  Reading
@@ -134,12 +139,36 @@ internal object CrossEngineConverter {
                 )
             }
 
+            val visitCols = columns(db, "moz_historyvisits")
+            val androidPlaces = isAndroidPlaces(placeCols, visitCols)
+
             // Older Firefox forks and some Android builds do not have every
             // column used by desktop Places. Select only what exists instead
             // of failing the whole transfer with "no such column".
+            //
+            // Fenix (and every current Firefox for Android build) uses the
+            // Application Services Places schema: visits are stored in
+            // milliseconds, with last_visit_date_local / visit_count_local.
+            // Desktop Firefox uses microseconds and a single visit_count.
+            // Mixing the two is what made imported history appear in 1601 or
+            // in the far future.
             val titleExpr = if ("title" in placeCols) "title" else "''"
-            val visitCountExpr = if ("visit_count" in placeCols) "visit_count" else "0"
-            val lastVisitExpr = if ("last_visit_date" in placeCols) "last_visit_date" else "NULL"
+            val visitCountExpr = when {
+                "visit_count_local" in placeCols && "visit_count_remote" in placeCols ->
+                    "COALESCE(visit_count_local,0)+COALESCE(visit_count_remote,0)"
+                "visit_count_local" in placeCols ->
+                    "COALESCE(visit_count_local,0)"
+                "visit_count" in placeCols -> "visit_count"
+                else -> "0"
+            }
+            val lastVisitExpr = when {
+                "last_visit_date_local" in placeCols && "last_visit_date_remote" in placeCols ->
+                    "MAX(COALESCE(last_visit_date_local,0),COALESCE(last_visit_date_remote,0))"
+                "last_visit_date_local" in placeCols ->
+                    "COALESCE(last_visit_date_local,0)"
+                "last_visit_date" in placeCols -> "last_visit_date"
+                else -> "NULL"
+            }
             val typedExpr = if ("typed" in placeCols) "typed" else "0"
 
             val placesById = LinkedHashMap<Long, SourcePlace>()
@@ -155,13 +184,13 @@ internal object CrossEngineConverter {
                         url = url,
                         title = c.getString(2) ?: "",
                         visitCount = c.getInt(3),
-                        lastVisitMicros = if (c.isNull(4)) 0L else c.getLong(4),
+                        lastVisitMicros = if (c.isNull(4)) 0L else
+                            geckoRawToUnixMicros(c.getLong(4), androidPlaces),
                         typed = c.getInt(5) > 0
                     )
                 }
             }
 
-            val visitCols = columns(db, "moz_historyvisits")
             if ("place_id" in visitCols) {
                 val dateExpr = if ("visit_date" in visitCols) "visit_date" else "NULL"
                 val typeExpr = if ("visit_type" in visitCols) "visit_type" else "0"
@@ -172,7 +201,8 @@ internal object CrossEngineConverter {
                     ).use { c ->
                         while (c.moveToNext()) {
                             val place = placesById[c.getLong(0)] ?: continue
-                            val time = if (c.isNull(1)) 0L else c.getLong(1)
+                            val rawTime = if (c.isNull(1)) 0L else c.getLong(1)
+                            val time = geckoRawToUnixMicros(rawTime, androidPlaces)
                             if (time > 0) place.visits.add(time)
                             if (c.getInt(2) == 2) place.typed = true
                         }
@@ -187,7 +217,10 @@ internal object CrossEngineConverter {
                 }
             }
 
-            return GeckoData(placesById.values.toList(), readGeckoBookmarks(db, placesById))
+            return GeckoData(
+                placesById.values.toList(),
+                readGeckoBookmarks(db, placesById, androidPlaces)
+            )
         } finally {
             db.close()
         }
@@ -204,7 +237,8 @@ internal object CrossEngineConverter {
 
     private fun readGeckoBookmarks(
         db: SQLiteDatabase,
-        placesById: Map<Long, SourcePlace>
+        placesById: Map<Long, SourcePlace>,
+        androidPlaces: Boolean
     ): List<SourceBookmark> {
         val nodes = LinkedHashMap<Long, GeckoNode>()
         try {
@@ -277,7 +311,7 @@ internal object CrossEngineConverter {
                     url = place.url,
                     path = listOf(rootLabel(root)) + folderPath(node.id),
                     dateAddedMillis = if (node.dateAdded > 0) {
-                        node.dateAdded / 1000
+                        geckoRawToUnixMillis(node.dateAdded, androidPlaces)
                     } else {
                         System.currentTimeMillis()
                     }
@@ -308,6 +342,14 @@ internal object CrossEngineConverter {
                     "Target is not a Gecko places database. Open the target browser once, then retry."
                 )
             }
+            val androidPlaces = isAndroidPlaces(placeCols, visitCols)
+            if (androidPlaces) {
+                // A 2.2.4-and-earlier Chrome -> Firefox transfer wrote Unix
+                // microseconds into Fenix's millisecond columns. Normalize
+                // those rows before importing so a retry repairs the visible
+                // dates instead of leaving them in the year 57000.
+                repairGeckoTimestamps(db, placeCols, visitCols, bookmarkCols, androidPlaces)
+            }
 
             var importedPlaces = 0
             var importedVisits = 0
@@ -317,11 +359,13 @@ internal object CrossEngineConverter {
             try {
                 val placeIds = HashMap<String, Long>()
                 for (place in data.places) {
-                    val id = upsertGeckoPlace(db, placeCols, place)
+                    val id = upsertGeckoPlace(db, placeCols, place, androidPlaces)
                     placeIds[place.url] = id
                     importedPlaces++
                     for (time in place.visits) {
-                        if (insertGeckoVisit(db, visitCols, id, time)) importedVisits++
+                        if (insertGeckoVisit(db, visitCols, id, time, androidPlaces)) {
+                            importedVisits++
+                        }
                     }
                 }
 
@@ -335,7 +379,8 @@ internal object CrossEngineConverter {
                     var parent = geckoRootForLabel(db, label) ?: rootId
                     for (folder in bookmark.path.drop(1)) {
                         parent = ensureGeckoFolder(
-                            db, bookmarkCols, parent, folder, bookmark.dateAddedMillis
+                            db, bookmarkCols, parent, folder,
+                            bookmark.dateAddedMillis, androidPlaces
                         )
                     }
                     val placeId = placeIds[bookmark.url]
@@ -343,11 +388,12 @@ internal object CrossEngineConverter {
                             db, placeCols,
                             SourcePlace(
                                 bookmark.url, bookmark.title, 1, 0, false
-                            )
+                            ),
+                            androidPlaces
                         ).also { placeIds[bookmark.url] = it }
 
                     if (insertGeckoBookmark(
-                            db, bookmarkCols, parent, placeId, bookmark
+                            db, bookmarkCols, parent, placeId, bookmark, androidPlaces
                         )
                     ) importedBookmarks++
                 }
@@ -396,7 +442,8 @@ internal object CrossEngineConverter {
     private fun upsertGeckoPlace(
         db: SQLiteDatabase,
         cols: Set<String>,
-        place: SourcePlace
+        place: SourcePlace,
+        androidPlaces: Boolean
     ): Long {
         val existing = queryLong(db, "SELECT id FROM moz_places WHERE url=?", arrayOf(place.url))
         val lastVisit = when {
@@ -404,6 +451,8 @@ internal object CrossEngineConverter {
             place.visits.isNotEmpty() -> place.visits.maxOrNull() ?: 0L
             else -> 0L
         }
+        val visitCount = maxOf(place.visitCount, place.visits.size)
+        val rawLastVisit = geckoUnixMicrosToRaw(lastVisit, androidPlaces)
 
         if (existing != null) {
             val update = ContentValues()
@@ -412,17 +461,36 @@ internal object CrossEngineConverter {
             if (update.size() > 0) {
                 db.update("moz_places", update, "id=?", arrayOf(existing.toString()))
             }
-            if ("visit_count" in cols) {
-                db.execSQL(
-                    "UPDATE moz_places SET visit_count=MAX(COALESCE(visit_count,0),?) WHERE id=?",
-                    arrayOf<Any>(maxOf(place.visitCount, place.visits.size), existing)
-                )
-            }
-            if ("last_visit_date" in cols && lastVisit > 0) {
-                db.execSQL(
-                    "UPDATE moz_places SET last_visit_date=MAX(COALESCE(last_visit_date,0),?) WHERE id=?",
-                    arrayOf<Any>(lastVisit, existing)
-                )
+            if (androidPlaces) {
+                if ("visit_count_local" in cols) {
+                    db.execSQL(
+                        "UPDATE moz_places SET visit_count_local=" +
+                            "MAX(COALESCE(visit_count_local,0),?) WHERE id=?",
+                        arrayOf<Any>(visitCount, existing)
+                    )
+                }
+                if ("last_visit_date_local" in cols && rawLastVisit > 0) {
+                    db.execSQL(
+                        "UPDATE moz_places SET last_visit_date_local=" +
+                            "MAX(COALESCE(last_visit_date_local,0),?) WHERE id=?",
+                        arrayOf<Any>(rawLastVisit, existing)
+                    )
+                }
+            } else {
+                if ("visit_count" in cols) {
+                    db.execSQL(
+                        "UPDATE moz_places SET visit_count=" +
+                            "MAX(COALESCE(visit_count,0),?) WHERE id=?",
+                        arrayOf<Any>(visitCount, existing)
+                    )
+                }
+                if ("last_visit_date" in cols && rawLastVisit > 0) {
+                    db.execSQL(
+                        "UPDATE moz_places SET last_visit_date=" +
+                            "MAX(COALESCE(last_visit_date,0),?) WHERE id=?",
+                        arrayOf<Any>(rawLastVisit, existing)
+                    )
+                }
             }
             if ("url_hash" in cols) {
                 db.execSQL(
@@ -437,11 +505,20 @@ internal object CrossEngineConverter {
         values.put("url", place.url)
         if ("title" in cols) values.put("title", place.title)
         if ("rev_host" in cols) values.put("rev_host", revHost(place.url))
-        if ("visit_count" in cols) values.put("visit_count", maxOf(place.visitCount, place.visits.size))
+        if (androidPlaces) {
+            if ("visit_count_local" in cols) values.put("visit_count_local", visitCount)
+            if ("last_visit_date_local" in cols && rawLastVisit > 0) {
+                values.put("last_visit_date_local", rawLastVisit)
+            }
+        } else {
+            if ("visit_count" in cols) values.put("visit_count", visitCount)
+            if ("last_visit_date" in cols && rawLastVisit > 0) {
+                values.put("last_visit_date", rawLastVisit)
+            }
+        }
         if ("hidden" in cols) values.put("hidden", 0)
         if ("typed" in cols) values.put("typed", if (place.typed) 1 else 0)
         if ("frecency" in cols) values.put("frecency", -1)
-        if ("last_visit_date" in cols && lastVisit > 0) values.put("last_visit_date", lastVisit)
         if ("guid" in cols) values.put("guid", geckoGuid())
         if ("url_hash" in cols) values.put("url_hash", geckoUrlHash(place.url))
         return db.insertOrThrow("moz_places", null, values)
@@ -451,22 +528,32 @@ internal object CrossEngineConverter {
         db: SQLiteDatabase,
         cols: Set<String>,
         placeId: Long,
-        time: Long
+        time: Long,
+        androidPlaces: Boolean
     ): Boolean {
         if (cols.isEmpty()) return false
+        val rawTime = geckoUnixMicrosToRaw(time, androidPlaces)
+        if (rawTime <= 0) return false
         val exists = queryLong(
             db,
             "SELECT 1 FROM moz_historyvisits WHERE place_id=? AND visit_date=? LIMIT 1",
-            arrayOf(placeId.toString(), time.toString())
+            arrayOf(placeId.toString(), rawTime.toString())
         )
         if (exists != null) return false
 
         val values = ContentValues()
         values.put("place_id", placeId)
-        values.put("visit_date", time)
+        values.put("visit_date", rawTime)
         if ("visit_type" in cols) values.put("visit_type", 1)
-        if ("session" in cols) values.put("session", 0)
-        if ("source" in cols) values.put("source", 0)
+        if (androidPlaces) {
+            // Application Services marks local visits with is_local=1. The
+            // column is NOT NULL with no default, so leaving it to
+            // fillRequired() would mark every imported visit as remote.
+            if ("is_local" in cols) values.put("is_local", 1)
+        } else {
+            if ("session" in cols) values.put("session", 0)
+            if ("source" in cols) values.put("source", 0)
+        }
         fillRequired(db, "moz_historyvisits", values)
         return try {
             db.insertOrThrow("moz_historyvisits", null, values)
@@ -481,7 +568,8 @@ internal object CrossEngineConverter {
         cols: Set<String>,
         parent: Long,
         name: String,
-        dateAddedMillis: Long
+        dateAddedMillis: Long,
+        androidPlaces: Boolean
     ): Long {
         val existing = queryLong(
             db,
@@ -495,7 +583,12 @@ internal object CrossEngineConverter {
             "SELECT COALESCE(MAX(position), -1) + 1 FROM moz_bookmarks WHERE parent=?",
             arrayOf(parent.toString())
         ) ?: 0L
-        val added = if (dateAddedMillis > 0) dateAddedMillis * 1000 else System.currentTimeMillis() * 1000
+        val nowMillis = System.currentTimeMillis()
+        val added = geckoUnixMillisToRaw(
+            if (dateAddedMillis > 0) dateAddedMillis else nowMillis,
+            androidPlaces
+        )
+        val modified = geckoUnixMillisToRaw(nowMillis, androidPlaces)
 
         val values = ContentValues()
         values.put("type", 2)
@@ -503,7 +596,7 @@ internal object CrossEngineConverter {
         values.put("position", position)
         values.put("title", name)
         if ("dateAdded" in cols) values.put("dateAdded", added)
-        if ("lastModified" in cols) values.put("lastModified", System.currentTimeMillis() * 1000)
+        if ("lastModified" in cols) values.put("lastModified", modified)
         if ("guid" in cols) values.put("guid", geckoGuid())
         fillRequired(db, "moz_bookmarks", values)
         return db.insertOrThrow("moz_bookmarks", null, values)
@@ -514,7 +607,8 @@ internal object CrossEngineConverter {
         cols: Set<String>,
         parent: Long,
         placeId: Long,
-        bookmark: SourceBookmark
+        bookmark: SourceBookmark,
+        androidPlaces: Boolean
     ): Boolean {
         val duplicate = queryLong(
             db,
@@ -529,11 +623,12 @@ internal object CrossEngineConverter {
             "SELECT COALESCE(MAX(position), -1) + 1 FROM moz_bookmarks WHERE parent=?",
             arrayOf(parent.toString())
         ) ?: 0L
-        val added = if (bookmark.dateAddedMillis > 0) {
-            bookmark.dateAddedMillis * 1000
-        } else {
-            System.currentTimeMillis() * 1000
-        }
+        val nowMillis = System.currentTimeMillis()
+        val added = geckoUnixMillisToRaw(
+            if (bookmark.dateAddedMillis > 0) bookmark.dateAddedMillis else nowMillis,
+            androidPlaces
+        )
+        val modified = geckoUnixMillisToRaw(nowMillis, androidPlaces)
 
         val values = ContentValues()
         values.put("type", 1)
@@ -542,7 +637,7 @@ internal object CrossEngineConverter {
         values.put("title", bookmark.title)
         values.put("fk", placeId)
         if ("dateAdded" in cols) values.put("dateAdded", added)
-        if ("lastModified" in cols) values.put("lastModified", System.currentTimeMillis() * 1000)
+        if ("lastModified" in cols) values.put("lastModified", modified)
         if ("guid" in cols) values.put("guid", geckoGuid())
         fillRequired(db, "moz_bookmarks", values)
         return try {
@@ -579,6 +674,10 @@ internal object CrossEngineConverter {
             var importedVisits = 0
             val urlCols = columns(db, "urls")
             val visitCols = columns(db, "visits")
+            // 2.2.4-and-earlier Firefox -> Chrome transfers read Fenix's
+            // millisecond visits as if they were microseconds, producing
+            // Chrome rows dated 1601. Repair those rows on the next transfer.
+            repairChromiumTimestamps(db, urlCols, visitCols)
 
             db.beginTransaction()
             try {
@@ -709,6 +808,7 @@ internal object CrossEngineConverter {
             JSONObject()
         }
         val roots = root.optJSONObject("roots") ?: JSONObject().also { root.put("roots", it) }
+        repairChromiumBookmarkDates(root)
 
         val bar = ensureRoot(roots, "bookmark_bar", "Bookmarks bar", 1L)
         val other = ensureRoot(roots, "other", "Other bookmarks", 2L)
@@ -1326,11 +1426,195 @@ internal object CrossEngineConverter {
         return if (schemaVersion >= 16) seconds * 1000L else seconds
     }
 
-    private fun chromeToUnixMicros(value: Long): Long =
-        if (value > 0) value - CHROME_EPOCH_OFFSET else 0L
+    private fun chromeToUnixMicros(value: Long): Long {
+        if (value <= 0) return 0L
+        return when {
+            value >= CHROME_MICROSECOND_MIN -> {
+                val unix = value - CHROME_EPOCH_OFFSET
+                if (unix >= UNIX_MICROSECOND_MIN) unix
+                else if (unix >= UNIX_MILLISECOND_MIN) unix * 1000L
+                else unix
+            }
+            value >= UNIX_MICROSECOND_MIN -> value
+            value >= CHROME_MILLISECOND_MIN -> value * 1000L - CHROME_EPOCH_OFFSET
+            value >= UNIX_MILLISECOND_MIN -> value * 1000L
+            value >= 10_000_000_000L -> value * 1_000_000L - CHROME_EPOCH_OFFSET
+            value >= 100_000_000L -> value * 1_000_000L
+            else -> 0L
+        }
+    }
 
-    private fun unixToChromeMicros(value: Long): Long =
-        if (value > 0) value + CHROME_EPOCH_OFFSET else 0L
+    private fun unixToChromeMicros(value: Long): Long {
+        if (value <= 0) return 0L
+        val micros = when {
+            value >= UNIX_MICROSECOND_MIN -> value
+            value >= UNIX_MILLISECOND_MIN -> value * 1000L
+            value >= 100_000_000L -> value * 1_000_000L
+            else -> value
+        }
+        return micros + CHROME_EPOCH_OFFSET
+    }
+
+    /**
+     * Fenix and other current Firefox for Android builds use Application
+     * Services Places, whose timestamps are milliseconds. Desktop Firefox
+     * uses PRTime microseconds. The local/remote columns are the reliable
+     * marker, so detect the layout instead of guessing from the package name.
+     */
+    private fun isAndroidPlaces(
+        placeCols: Set<String>,
+        visitCols: Set<String>
+    ): Boolean =
+        "last_visit_date_local" in placeCols ||
+            "visit_count_local" in placeCols ||
+            "is_local" in visitCols
+
+    private fun geckoRawToUnixMicros(value: Long, androidPlaces: Boolean): Long {
+        if (value <= 0) return 0L
+        return when {
+            value >= CHROME_MICROSECOND_MIN -> {
+                val unix = value - CHROME_EPOCH_OFFSET
+                if (unix >= UNIX_MICROSECOND_MIN) unix
+                else if (unix >= UNIX_MILLISECOND_MIN) unix * 1000L
+                else unix
+            }
+            value >= UNIX_MICROSECOND_MIN -> value
+            value >= CHROME_MILLISECOND_MIN -> value * 1000L - CHROME_EPOCH_OFFSET
+            value >= UNIX_MILLISECOND_MIN -> value * 1000L
+            value >= 10_000_000_000L ->
+                if (androidPlaces) value * 1000L else value * 1_000_000L - CHROME_EPOCH_OFFSET
+            value >= 100_000_000L ->
+                if (androidPlaces) value * 1000L else value * 1_000_000L
+            else -> if (androidPlaces) value * 1000L else value
+        }
+    }
+
+    private fun geckoRawToUnixMillis(value: Long, androidPlaces: Boolean): Long =
+        geckoRawToUnixMicros(value, androidPlaces) / 1000L
+
+    private fun geckoUnixMicrosToRaw(value: Long, androidPlaces: Boolean): Long =
+        if (value <= 0) 0L else if (androidPlaces) value / 1000L else value
+
+    private fun geckoUnixMillisToRaw(value: Long, androidPlaces: Boolean): Long =
+        if (value <= 0) 0L else if (androidPlaces) value else value * 1000L
+
+    /**
+     * Repairs data written by older Trestle versions. Android Places columns
+     * are milliseconds, so microsecond values from 2.2.4 are recognizable by
+     * magnitude; the same applies to Chrome's 1601-epoch rows. Values that
+     * are already valid local milliseconds are left untouched.
+     */
+    private fun repairGeckoTimestamps(
+        db: SQLiteDatabase,
+        placeCols: Set<String>,
+        visitCols: Set<String>,
+        bookmarkCols: Set<String>,
+        androidPlaces: Boolean
+    ) {
+        try {
+            if (androidPlaces) {
+                if ("visit_date" in visitCols) {
+                    repairAndroidTimestampColumn(db, "moz_historyvisits", "visit_date")
+                }
+                for (column in listOf("last_visit_date_local", "last_visit_date_remote")) {
+                    if (column in placeCols) {
+                        repairAndroidTimestampColumn(db, "moz_places", column)
+                    }
+                }
+                for (column in listOf("dateAdded", "lastModified")) {
+                    if (column in bookmarkCols) {
+                        repairAndroidTimestampColumn(db, "moz_bookmarks", column)
+                    }
+                }
+            } else {
+                if ("visit_date" in visitCols) {
+                    repairDesktopTimestampColumn(db, "moz_historyvisits", "visit_date")
+                }
+                if ("last_visit_date" in placeCols) {
+                    repairDesktopTimestampColumn(db, "moz_places", "last_visit_date")
+                }
+                for (column in listOf("dateAdded", "lastModified")) {
+                    if (column in bookmarkCols) {
+                        repairDesktopTimestampColumn(db, "moz_bookmarks", column)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun repairAndroidTimestampColumn(
+        db: SQLiteDatabase,
+        table: String,
+        column: String
+    ) {
+        val c = "`$column`"
+        db.execSQL(
+            "UPDATE `$table` SET $c=($c-$CHROME_EPOCH_OFFSET)/1000 " +
+                "WHERE $c>=$CHROME_MICROSECOND_MIN"
+        )
+        db.execSQL(
+            "UPDATE `$table` SET $c=$c/1000 " +
+                "WHERE $c>=$UNIX_MICROSECOND_MIN AND $c<$CHROME_MICROSECOND_MIN"
+        )
+        db.execSQL(
+            "UPDATE `$table` SET $c=$c-$CHROME_EPOCH_MILLIS " +
+                "WHERE $c>=$CHROME_MILLISECOND_MIN AND $c<$UNIX_MICROSECOND_MIN"
+        )
+    }
+
+    private fun repairDesktopTimestampColumn(
+        db: SQLiteDatabase,
+        table: String,
+        column: String
+    ) {
+        val c = "`$column`"
+        db.execSQL(
+            "UPDATE `$table` SET $c=$c-$CHROME_EPOCH_OFFSET " +
+                "WHERE $c>=$CHROME_MICROSECOND_MIN"
+        )
+        db.execSQL(
+            "UPDATE `$table` SET $c=$c*1000 " +
+                "WHERE $c>=$UNIX_MILLISECOND_MIN AND $c<$UNIX_MICROSECOND_MIN"
+        )
+    }
+
+    private fun repairChromiumTimestamps(
+        db: SQLiteDatabase,
+        urlCols: Set<String>,
+        visitCols: Set<String>
+    ) {
+        fun fixed(column: String): String {
+            val delta = "(`$column`-$CHROME_EPOCH_OFFSET)"
+            return "CASE WHEN $delta BETWEEN $UNIX_MILLISECOND_MIN AND 9999999999999 " +
+                "THEN $CHROME_EPOCH_OFFSET+$delta*1000 ELSE `$column` END"
+        }
+        try {
+            if ("visit_time" in visitCols) {
+                db.execSQL("UPDATE visits SET visit_time=${fixed("visit_time")}")
+            }
+            if ("last_visit_time" in urlCols) {
+                db.execSQL("UPDATE urls SET last_visit_time=${fixed("last_visit_time")}")
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun repairChromiumBookmarkDates(node: JSONObject) {
+        for (key in listOf("date_added", "date_modified", "date_last_used")) {
+            val raw = node.optString(key).toLongOrNull() ?: continue
+            if (raw <= 0) continue
+            val unix = raw - CHROME_EPOCH_OFFSET
+            if (unix in UNIX_MILLISECOND_MIN..9_999_999_999_999L) {
+                node.put(key, (CHROME_EPOCH_OFFSET + unix * 1000L).toString())
+            }
+        }
+        val children = node.optJSONArray("children") ?: return
+        for (i in 0 until children.length()) {
+            children.optJSONObject(i)?.let { repairChromiumBookmarkDates(it) }
+        }
+    }
+
 
     private fun chromeTimeString(millis: Long): String {
         val ms = if (millis > 0) millis else System.currentTimeMillis()
