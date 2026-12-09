@@ -451,6 +451,38 @@ ensure_dst_profile() {
     return 1
 }
 
+# Replace a pref.js value. Used for extension scopes, where the target
+# must allow extensions copied from another browser's profile.
+gecko_put_pref() {
+    local file="$1" key="$2" value="$3"
+    [ -f "$file" ] || touch "$file" 2>/dev/null
+    local tmp="${file}.tmp.$$"
+    grep -v "\"${key}\"" "$file" > "$tmp" 2>/dev/null || true
+    printf 'user_pref("%s", %s);\n' "$key" "$value" >> "$tmp"
+    mv -f "$tmp" "$file"
+}
+
+# Clint Gecko remembers which extension IDs are enabled for each
+# WebProfile in its default SharedPreferences (profile_ext_*). A target that
+# was opened before the migration has that set empty, and Clint then disables
+# every extension imported into its profile on the next start. Remove the
+# stale gate so Clint snapshots the live (migrated) extension list instead.
+reset_clint_extension_gate() {
+    [ "$DST" = "com.jhaiian.clint.gecko" ] || return 0
+    local sp="${G_DATA_DIR}/shared_prefs"
+    [ -d "$sp" ] || return 0
+    local f
+    for f in "$sp"/*.xml; do
+        [ -f "$f" ] || continue
+        grep -q 'profile_ext_' "$f" 2>/dev/null || continue
+        sed -i \
+            -e '/<set name="profile_ext_[^"]*"[^>]*\/>/d' \
+            -e '/<set name="profile_ext_[^"]*">/,/<\/set>/d' \
+            "$f" 2>/dev/null
+        log_ok "Reset Clint extension gate: $(basename "$f")"
+    done
+}
+
 # ============================================================
 #  MAIN FLOW
 # ============================================================
@@ -774,6 +806,21 @@ main() {
         done
     fi
 
+    # Sideloaded extensions must be allowed to run in the target profile.
+    # Firefox defaults autoDisableScopes to 15, which disables add-ons that
+    # were placed in the profile by a migration instead of through the UI.
+    [ -f "$dst_prefs" ] || touch "$dst_prefs" 2>/dev/null
+    if [ -f "$dst_prefs" ]; then
+        gecko_put_pref "$dst_prefs" "extensions.autoDisableScopes" "0"
+        if ! grep -q '"extensions.enabledScopes"' "$dst_prefs" 2>/dev/null; then
+            gecko_put_pref "$dst_prefs" "extensions.enabledScopes" "15"
+        fi
+        if ! grep -q '"extensions.webextensions.enabledScopes"' "$dst_prefs" 2>/dev/null; then
+            gecko_put_pref "$dst_prefs" "extensions.webextensions.enabledScopes" "15"
+        fi
+        log_ok "Extension scopes enabled"
+    fi
+
     # Extension IndexedDB. Firefox stores extension storage under
     # storage/default on current builds and keeps long-lived data under
     # storage/permanent on some versions.
@@ -811,6 +858,7 @@ main() {
     if [ "$src_ext_n" -gt 0 ] && [ "$dst_ext_n" -eq 0 ]; then
         log_warn "Source has $src_ext_n extension entries but the target manifest is empty; open Firefox once and check about:addons"
     fi
+    reset_clint_extension_gate
     else
         log_info "Extension migration disabled; target extensions preserved"
     fi
