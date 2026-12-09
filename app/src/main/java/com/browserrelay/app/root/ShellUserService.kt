@@ -17,7 +17,16 @@ class ShellUserService : IShellService.Stub() {
             val process = ProcessBuilder("/system/bin/sh", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
+            val output = process.inputStream.bufferedReader().use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(8192)
+                var read: Int
+                while (reader.read(buf).also { read = it } >= 0) {
+                    if (read > 0) sb.append(buf, 0, read)
+                    if (sb.length > 768_000) sb.delete(0, sb.length / 2)
+                }
+                sb.toString()
+            }
             val finished = process.waitFor(600, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()

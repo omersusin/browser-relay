@@ -26,10 +26,10 @@ object ShizukuShell {
     private const val REQUEST_CODE = 1001
     private const val TAG = "browser_relay_shell"
 
-    private var appContext: Context? = null
-    private var service: IShellService? = null
+    @Volatile private var appContext: Context? = null
+    @Volatile private var service: IShellService? = null
     private val connecting = AtomicBoolean(false)
-    private var pendingConnect: ((Boolean) -> Unit)? = null
+    @Volatile private var pendingConnect: ((Boolean) -> Unit)? = null
     @Volatile private var lastError: String? = null
 
     private val connection = object : ServiceConnection {
@@ -56,7 +56,7 @@ object ShizukuShell {
             pendingPermission = null
         }
 
-    private var pendingPermission: ((Boolean) -> Unit)? = null
+    @Volatile private var pendingPermission: ((Boolean) -> Unit)? = null
 
     fun initialize(context: Context) {
         appContext = context.applicationContext

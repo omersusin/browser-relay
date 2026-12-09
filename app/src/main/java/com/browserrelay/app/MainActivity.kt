@@ -6,6 +6,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.net.Uri
@@ -24,6 +26,8 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.browserrelay.app.core.BrowserCatalog
@@ -52,6 +56,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.shape.MaterialShapes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -135,8 +141,14 @@ class MainActivity : AppCompatActivity() {
             )
         )
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
+        val lightBars = resources.getBoolean(R.bool.light_system_bars)
+        WindowInsetsControllerCompat(window, b.root).apply {
+            isAppearanceLightStatusBars = lightBars
+            isAppearanceLightNavigationBars = lightBars
+        }
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or
@@ -396,7 +408,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreSelection() {
-        installedBrowsers = BrowserCatalog.installed(this)
+        lifecycleScope.launch {
+            val browsers = withContext(Dispatchers.IO) {
+                BrowserCatalog.installed(this@MainActivity)
+            }
+            installedBrowsers = browsers
+            applyRestoredSelection()
+            updateUi()
+        }
+    }
+
+    private fun applyRestoredSelection() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val savedSource = prefs.getString(KEY_SOURCE, null)
         val savedTarget = prefs.getString(KEY_TARGET, null)
@@ -1605,8 +1627,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun versionName(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName
-            ?: getString(R.string.version_unknown)
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName, PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        info.versionName ?: getString(R.string.version_unknown)
     } catch (_: Exception) {
         getString(R.string.version_unknown)
     }
