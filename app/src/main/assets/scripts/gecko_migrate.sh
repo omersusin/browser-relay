@@ -420,7 +420,7 @@ find_gecko_profile() {
         done
     fi
 
-    log_error "PROFILE NOT FOUND: $pkg"
+    log_warn "PROFILE NOT FOUND: $pkg (discovery probe)"
     return 1
 }
 

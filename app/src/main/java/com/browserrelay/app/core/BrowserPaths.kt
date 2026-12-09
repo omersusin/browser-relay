@@ -3,6 +3,7 @@ package com.browserrelay.app.core
 import com.browserrelay.app.root.RootHelper
 import kotlinx.coroutines.delay
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Shared, root-aware browser data discovery.
@@ -47,9 +48,28 @@ object BrowserPaths {
         return r.stdout.contains("YES")
     }
 
+    /** Batch existence checks into one root shell instead of one process per path. */
+    suspend fun existsAll(paths: List<String>): Set<String> {
+        if (paths.isEmpty()) return emptySet()
+        val cmd = paths.mapIndexed { i, path -> "[ -e ${q(path)} ] && echo $i" }
+            .joinToString("; ")
+        val found = RootHelper.exec(cmd).stdout.lineSequence()
+            .mapNotNull { it.trim().toIntOrNull() }
+            .toSet()
+        return paths.filterIndexed { i, _ -> i in found }.toSet()
+    }
+
+    private val dataDirCache = ConcurrentHashMap<String, String>()
+
     suspend fun dataDir(pkg: String): String? {
-        for (candidate in listOf("/data/data/$pkg", "/data/user/0/$pkg")) {
-            if (exists(candidate)) return candidate
+        dataDirCache[pkg]?.let { return it }
+        val candidates = listOf("/data/data/$pkg", "/data/user/0/$pkg")
+        val existing = existsAll(candidates)
+        for (candidate in candidates) {
+            if (candidate in existing) {
+                dataDirCache[pkg] = candidate
+                return candidate
+            }
         }
         // Fall back to PackageManager, which also handles secondary users.
         val r = RootHelper.exec(
@@ -58,7 +78,10 @@ object BrowserPaths {
         )
         for (line in r.stdout.lineSequence()) {
             val path = line.trim()
-            if (path.startsWith("/") && exists(path)) return path
+            if (path.startsWith("/") && exists(path)) {
+                dataDirCache[pkg] = path
+                return path
+            }
         }
         return null
     }
@@ -67,13 +90,9 @@ object BrowserPaths {
         val dd = dataDir(pkg) ?: return null
 
         var base: String? = null
-        for (name in CHROMIUM_BASE_DIRS) {
-            val candidate = "$dd/$name"
-            if (exists(candidate)) {
-                base = candidate
-                break
-            }
-        }
+        val baseCandidates = CHROMIUM_BASE_DIRS.map { "$dd/$it" }
+        val existingBases = existsAll(baseCandidates)
+        base = baseCandidates.firstOrNull { it in existingBases }
 
         if (base == null) {
             val found = RootHelper.exec(
@@ -109,15 +128,20 @@ object BrowserPaths {
 
         if (candidates.isEmpty()) return null
 
+        // One root shell for every candidate size instead of stat-per-profile.
+        val fragments = candidates.joinToString("; ") { dir ->
+            val files = listOf("$dir/History", "$dir/Bookmarks", "$dir/Preferences")
+                .joinToString(" ") { q(it) }
+            "s=0; for f in $files; do if [ -f \"\$f\" ]; then " +
+                "n=\$(stat -c '%s' \"\$f\" 2>/dev/null); n=\${n:-0}; s=\$((s+n)); fi; done; " +
+                "printf '%s %s\\n' \"\$s\" ${q(dir)}"
+        }
         var best: String? = null
         var bestScore = -1L
-        for (dir in candidates) {
-            if (!exists(dir)) continue
-            val size = RootHelper.exec(
-                "for f in ${q("$dir/History")} ${q("$dir/Bookmarks")} ${q("$dir/Preferences")}; do " +
-                    "[ -f \"\$f\" ] && stat -c '%s' \"\$f\" 2>/dev/null; done | " +
-                    "awk '{s+=\$1} END {print s+0}'"
-            ).stdout.trim().toLongOrNull() ?: 0L
+        for (line in RootHelper.exec(fragments).stdout.lineSequence()) {
+            val size = line.substringBefore(' ').trim().toLongOrNull() ?: 0L
+            val dir = line.substringAfter(' ', "").trim()
+            if (dir.isBlank()) continue
             // A profile with real data wins. Default wins ties.
             val score = if (dir == default && size > 0) size + 1 else size
             if (score > bestScore) {
@@ -211,12 +235,15 @@ object BrowserPaths {
         ).outputLines.filter { it.startsWith("/") }
         if (dirs.isEmpty()) return null
 
+        val fragments = dirs.joinToString("; ") { dir ->
+            "printf '%s %s\\n' \"\$(stat -c %Y ${q("$dir/places.sqlite")} 2>/dev/null || echo 0)\" ${q(dir)}"
+        }
         var best: String? = null
         var bestTime = -1L
-        for (dir in dirs) {
-            val time = RootHelper.exec(
-                "stat -c %Y ${q("$dir/places.sqlite")} 2>/dev/null"
-            ).stdout.trim().toLongOrNull() ?: 0L
+        for (line in RootHelper.exec(fragments).stdout.lineSequence()) {
+            val time = line.substringBefore(' ').trim().toLongOrNull() ?: 0L
+            val dir = line.substringAfter(' ', "").trim()
+            if (dir.isBlank()) continue
             if (time > bestTime) {
                 bestTime = time
                 best = dir
@@ -226,11 +253,14 @@ object BrowserPaths {
     }
 
     private suspend fun isLikelyGeckoProfile(dir: String): Boolean =
-        exists("$dir/prefs.js") ||
-            exists("$dir/times.json") ||
-            exists("$dir/compatibility.ini") ||
-            exists("$dir/places.sqlite") ||
-            exists("$dir/extensions.json")
+        likelyGeckoProfiles(listOf(dir)).isNotEmpty()
+
+    private suspend fun likelyGeckoProfiles(dirs: List<String>): Set<String> {
+        if (dirs.isEmpty()) return emptySet()
+        val markers = listOf("prefs.js", "times.json", "compatibility.ini", "places.sqlite", "extensions.json")
+        val existing = existsAll(dirs.flatMap { dir -> markers.map { "$dir/$it" } })
+        return dirs.filter { dir -> markers.any { "$dir/$it" in existing } }.toSet()
+    }
 
     suspend fun geckoProfile(pkg: String): GeckoProfile? {
         val dd = dataDir(pkg) ?: return null
@@ -244,8 +274,9 @@ object BrowserPaths {
             val dirs = RootHelper.exec(
                 "find ${q(mozilla)} -mindepth 1 -maxdepth 1 -type d 2>/dev/null"
             ).outputLines.filter { it.startsWith("/") }
-            profile = dirs.firstOrNull { it.contains(".default") && isLikelyGeckoProfile(it) }
-                ?: dirs.firstOrNull { isLikelyGeckoProfile(it) }
+            val likely = likelyGeckoProfiles(dirs)
+            profile = dirs.firstOrNull { it.contains(".default") && it in likely }
+                ?: dirs.firstOrNull { it in likely }
         }
 
         val places = when {

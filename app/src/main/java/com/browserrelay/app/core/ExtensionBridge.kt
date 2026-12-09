@@ -157,8 +157,21 @@ internal object ExtensionBridge {
             .trim('_').ifBlank { id }.take(80)
         val temp = File(cacheDir, "$safe.crx")
         try {
+            var total = 0L
             conn.inputStream.use { input ->
-                temp.outputStream().use { output -> input.copyTo(output) }
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > 256L * 1024 * 1024) {
+                            temp.delete()
+                            return null
+                        }
+                        output.write(buffer, 0, n)
+                    }
+                }
             }
             if (temp.length() < 4) return null
             val head = ByteArray(4)
@@ -347,7 +360,26 @@ internal object ExtensionBridge {
     private fun httpText(url: String): String? {
         val conn = open(url) ?: return null
         return try {
-            conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            val bytes = conn.inputStream.use { input ->
+                val chunks = mutableListOf<ByteArray>()
+                val buffer = ByteArray(32 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    total += n
+                    if (total > 2 * 1024 * 1024) return@use null
+                    chunks.add(buffer.copyOf(n))
+                }
+                val all = ByteArray(total)
+                var offset = 0
+                for (chunk in chunks) {
+                    chunk.copyInto(all, offset)
+                    offset += chunk.size
+                }
+                all
+            } ?: return null
+            String(bytes, StandardCharsets.UTF_8)
         } catch (_: Exception) {
             null
         } finally {

@@ -1,7 +1,11 @@
 package com.browserrelay.app.root
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
@@ -32,6 +36,9 @@ data class CommandResult(
  */
 object RootHelper {
 
+    private const val COMMAND_TIMEOUT_MS = 600_000L
+    private const val STREAM_TIMEOUT_MS = 1_800_000L
+
     /**
      * FIX: Mount namespace isolation bypass.
      * On Android, su shell runs in the app's mount namespace.
@@ -43,9 +50,15 @@ object RootHelper {
             "exec nsenter -t 1 -m -- /system/bin/sh; fi"
 
     @Volatile private var suChecked: Boolean? = null
+    @Volatile private var suGeneration: Int = 0
+
+    /** Shell-quote a value for safe use as one argv token in `sh -c`. */
+    fun shellQuote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 
     /** Clear the cached su result so an explicit "Retry" can prompt again. */
     fun invalidateRootCache() {
+        suGeneration++
         suChecked = null
     }
 
@@ -70,21 +83,16 @@ object RootHelper {
 
     private suspend fun checkSu(): Boolean = withContext(Dispatchers.IO) {
         suChecked?.let { return@withContext it }
+        val generation = suGeneration
         val result = try {
-            val process = Runtime.getRuntime().exec("su")
-            val os = DataOutputStream(process.outputStream)
-            os.writeBytes("id\n")
-            os.writeBytes("exit\n")
-            os.flush()
-            os.close()
-
-            val output = BufferedReader(InputStreamReader(process.inputStream)).readText()
-            process.waitFor(10, TimeUnit.SECONDS)
-            output.contains("uid=0")
+            val r = runSuCaptured("id", 10_000L)
+            r.exitCode == 0 && r.stdout.contains("uid=0")
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             false
         }
-        suChecked = result
+        if (generation == suGeneration) suChecked = result
         result
     }
 
@@ -98,10 +106,11 @@ object RootHelper {
 
     suspend fun execMultiple(commands: List<String>): CommandResult =
         withContext(Dispatchers.IO) {
+            val joined = commands.joinToString("\n")
             if (checkSu()) {
-                suExec(commands.joinToString("\n"))
+                suExec(joined)
             } else {
-                shizukuExec(commands.joinToString("\n"))
+                shizukuExec(joined)
             }
         }
 
@@ -110,12 +119,16 @@ object RootHelper {
         args: List<String> = emptyList(),
         onLine: suspend (String) -> Unit
     ): Int = withContext(Dispatchers.IO) {
-        if (!checkSu()) {
-            val fullCommand = buildString {
-                append("sh \"$scriptPath\"")
-                args.forEach { append(" \"$it\"") }
+        val fullCommand = buildString {
+            append("sh ")
+            append(shellQuote(scriptPath))
+            args.forEach {
+                append(' ')
+                append(shellQuote(it))
             }
-            val result = withTimeoutOrNull(600_000) { ShizukuShell.exec(fullCommand) }
+        }
+        if (!checkSu()) {
+            val result = withTimeoutOrNull(STREAM_TIMEOUT_MS) { ShizukuShell.exec(fullCommand) }
             if (result == null) {
                 withContext(Dispatchers.Main) {
                     onLine("[EXCEPTION] Shizuku shell timed out")
@@ -125,36 +138,18 @@ object RootHelper {
             for (line in result.stdout.lineSequence()) {
                 withContext(Dispatchers.Main) { onLine(line) }
             }
+            if (result.stderr.isNotBlank()) {
+                result.stderr.lineSequence().forEach { line ->
+                    withContext(Dispatchers.Main) { onLine(line) }
+                }
+            }
             return@withContext result.exitCode
         }
 
         try {
-            val process = Runtime.getRuntime().exec("su")
-            val os = DataOutputStream(process.outputStream)
-
-            os.writeBytes("$ENTER_GLOBAL_NS\n")
-
-            val fullCommand = buildString {
-                append("sh \"$scriptPath\"")
-                args.forEach { append(" \"$it\"") }
-            }
-            os.writeBytes("$fullCommand 2>&1\n")
-            os.writeBytes("exit\n")
-            os.flush()
-            os.close()
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                line?.let {
-                    withContext(Dispatchers.Main) {
-                        onLine(it)
-                    }
-                }
-            }
-            reader.close()
-
-            process.waitFor()
+            runSuStreaming("$fullCommand 2>&1", STREAM_TIMEOUT_MS, onLine)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             withContext(Dispatchers.Main) {
                 onLine("[EXCEPTION] ${e.message}")
@@ -164,50 +159,156 @@ object RootHelper {
     }
 
     private suspend fun shizukuExec(command: String): CommandResult {
-        val result = withTimeoutOrNull(600_000) { ShizukuShell.exec(command) }
+        val result = withTimeoutOrNull(COMMAND_TIMEOUT_MS) { ShizukuShell.exec(command) }
             ?: return CommandResult(
                 -1, "", "Shizuku shell timed out or is unavailable.", false
             )
         return result
     }
 
-    private suspend fun suExec(command: String): CommandResult = withContext(Dispatchers.IO) {
-        try {
-            val process = Runtime.getRuntime().exec("su")
-            val os = DataOutputStream(process.outputStream)
+    private suspend fun suExec(command: String): CommandResult =
+        runSuCaptured(command, COMMAND_TIMEOUT_MS)
 
+    private suspend fun waitForProcess(process: Process, timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (process.waitFor(100, TimeUnit.MILLISECONDS)) return true
+            if (System.nanoTime() >= deadline) return false
+        }
+    }
+
+    private suspend fun runSuCaptured(command: String, timeoutMs: Long): CommandResult =
+        coroutineScope {
+            var process: Process? = null
+            try {
+                val p = Runtime.getRuntime().exec("su").also { process = it }
+                val stdout = StringBuilder()
+                val stderr = StringBuilder()
+
+                val outJob = async(Dispatchers.IO) {
+                    try {
+                        val reader = BufferedReader(InputStreamReader(p.inputStream))
+                        reader.forEachLine { line ->
+                            synchronized(stdout) { stdout.appendLine(line) }
+                        }
+                        reader.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                val errJob = async(Dispatchers.IO) {
+                    try {
+                        val reader = BufferedReader(InputStreamReader(p.errorStream))
+                        reader.forEachLine { line ->
+                            synchronized(stderr) { stderr.appendLine(line) }
+                        }
+                        reader.close()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val os = DataOutputStream(p.outputStream)
+                os.writeBytes("$ENTER_GLOBAL_NS\n")
+                os.writeBytes("$command\nexit\n")
+                os.flush()
+                os.close()
+
+                val finished = waitForProcess(p, timeoutMs)
+                if (!finished) {
+                    p.destroyForcibly()
+                    outJob.cancel()
+                    errJob.cancel()
+                    return@coroutineScope CommandResult(
+                        -1,
+                        synchronized(stdout) { stdout.toString().trim() },
+                        synchronized(stderr) { stderr.toString().trim() }
+                            .ifBlank { "Root command timed out after ${timeoutMs / 1000}s" },
+                        false
+                    )
+                }
+
+                outJob.await()
+                errJob.await()
+                val exitCode = p.exitValue()
+                CommandResult(
+                    exitCode = exitCode,
+                    stdout = synchronized(stdout) { stdout.toString().trim() },
+                    stderr = synchronized(stderr) { stderr.toString().trim() },
+                    success = exitCode == 0
+                )
+            } catch (e: CancellationException) {
+                process?.destroyForcibly()
+                throw e
+            } catch (e: Exception) {
+                CommandResult(-1, "", e.message ?: "Error", false)
+            } finally {
+                if (process?.isAlive == true) process?.destroyForcibly()
+            }
+        }
+
+    private suspend fun runSuStreaming(
+        command: String,
+        timeoutMs: Long,
+        onLine: suspend (String) -> Unit
+    ): Int = coroutineScope {
+        var process: Process? = null
+        try {
+            val p = Runtime.getRuntime().exec("su").also { process = it }
+            val stderr = StringBuilder()
+
+            val errJob = async(Dispatchers.IO) {
+                try {
+                    val reader = BufferedReader(InputStreamReader(p.errorStream))
+                    reader.forEachLine { line ->
+                        synchronized(stderr) { stderr.appendLine(line) }
+                    }
+                    reader.close()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
+            val outJob = async(Dispatchers.IO) {
+                val reader = BufferedReader(InputStreamReader(p.inputStream))
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    withContext(Dispatchers.Main) { onLine(line.orEmpty()) }
+                }
+                reader.close()
+            }
+
+            val os = DataOutputStream(p.outputStream)
             os.writeBytes("$ENTER_GLOBAL_NS\n")
-            os.writeBytes("$command\n")
-            os.writeBytes("exit\n")
+            os.writeBytes("$command\nexit\n")
             os.flush()
             os.close()
 
-            val stdoutBuilder = StringBuilder()
-            val stderrBuilder = StringBuilder()
-
-            val stderrJob = launch {
-                try {
-                    val reader = BufferedReader(InputStreamReader(process.errorStream))
-                    reader.forEachLine { stderrBuilder.appendLine(it) }
-                    reader.close()
-                } catch (_: Exception) {}
+            val finished = waitForProcess(p, timeoutMs)
+            if (!finished) {
+                p.destroyForcibly()
+                outJob.cancel()
+                errJob.cancel()
+                withContext(Dispatchers.Main) {
+                    onLine("[EXCEPTION] Root command timed out after ${timeoutMs / 1000}s")
+                }
+                return@coroutineScope -1
             }
 
-            val stdoutReader = BufferedReader(InputStreamReader(process.inputStream))
-            stdoutReader.forEachLine { stdoutBuilder.appendLine(it) }
-            stdoutReader.close()
-
-            stderrJob.join()
-            val exitCode = process.waitFor()
-
-            CommandResult(
-                exitCode = exitCode,
-                stdout = stdoutBuilder.toString().trim(),
-                stderr = stderrBuilder.toString().trim(),
-                success = exitCode == 0
-            )
-        } catch (e: Exception) {
-            CommandResult(-1, "", e.message ?: "Error", false)
+            outJob.await()
+            errJob.await()
+            val errText = synchronized(stderr) { stderr.toString().trim() }
+            if (errText.isNotBlank()) {
+                errText.lineSequence().forEach { line ->
+                    withContext(Dispatchers.Main) { onLine(line) }
+                }
+            }
+            p.exitValue()
+        } catch (e: CancellationException) {
+            process?.destroyForcibly()
+            throw e
+        } finally {
+            if (process?.isAlive == true) process?.destroyForcibly()
         }
     }
 }

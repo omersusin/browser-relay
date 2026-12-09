@@ -192,7 +192,7 @@
                 android:id="@+id/btnSettingsRefresh"
                 style="@style/Widget.BrowserRelay.Button.Text"
                 android:layout_width="wrap_content"
-                android:layout_height="44dp"
+                android:layout_height="48dp"
                 android:text="@string/settings_retry_access" />
         </LinearLayout>
 

@@ -231,4 +231,5 @@
     <string name="history_complete">Tamamlandı</string>
     <string name="history_partial">Kısmi</string>
     <string name="history_failed">Başarısız</string>
+    <string name="browser_selected">seçili</string>
 </resources>

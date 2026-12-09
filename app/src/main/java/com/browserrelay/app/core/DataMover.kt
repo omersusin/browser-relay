@@ -62,7 +62,7 @@ class DataMover(private val context: Context) {
         try {
             val res = RootHelper.exec(
                 """dd=""
-                for p in "/data/data/$pkg" "/data/user/0/$pkg"; do
+                for p in ${BrowserPaths.q("/data/data/$pkg")} ${BrowserPaths.q("/data/user/0/$pkg")}; do
                     [ -d "${'$'}p" ] && dd="${'$'}p" && break
                 done
                 [ -z "${'$'}dd" ] && exit 1
@@ -171,6 +171,7 @@ class DataMover(private val context: Context) {
                 )
             ) { line ->
                 logLines.add(line)
+                if (logLines.size > 10_000) logLines.subList(0, 2_000).clear()
                 val phaseMatch = Regex("""PHASE\s+(\d+):\s*(.*)""").find(line)
                 if (phaseMatch != null) {
                     phase = phaseMatch.groupValues[1].toIntOrNull() ?: phase
@@ -181,21 +182,30 @@ class DataMover(private val context: Context) {
                 if ("[ERR]" in line) errors.add(line.substringAfter("[ERR]").trim())
             }
 
-            if (engine == BrowserType.CHROMIUM) {
-                kotlinPatchChromium(sourcePkg, targetPkg).forEach { if (!it.success) warnings.add(it.message) }
-            } else if (engine == BrowserType.GECKO) {
-                kotlinPatchGecko(sourcePkg, targetPkg).forEach { if (!it.success) warnings.add(it.message) }
-                if (options.includeExtensions) {
-                    warnings.addAll(verifyGeckoExtensions(sourcePkg, targetPkg))
+            val patchFailures = mutableListOf<String>()
+            if (exitCode == 0) {
+                if (engine == BrowserType.CHROMIUM) {
+                    kotlinPatchChromium(sourcePkg, targetPkg).forEach {
+                        if (!it.success) patchFailures.add(it.message)
+                    }
+                } else if (engine == BrowserType.GECKO) {
+                    kotlinPatchGecko(sourcePkg, targetPkg).forEach {
+                        if (!it.success) patchFailures.add(it.message)
+                    }
+                    if (options.includeExtensions) {
+                        patchFailures.addAll(verifyGeckoExtensions(sourcePkg, targetPkg))
+                    }
+                    if (options.copyFirefoxAccount) {
+                        repairFirefoxAccount(sourcePkg, targetPkg)?.let { patchFailures.add(it) }
+                        verifyFirefoxAccount(sourcePkg, targetPkg)?.let { patchFailures.add(it) }
+                    }
                 }
-                if (options.copyFirefoxAccount) {
-                    repairFirefoxAccount(sourcePkg, targetPkg)?.let { warnings.add(it) }
-                    verifyFirefoxAccount(sourcePkg, targetPkg)?.let { warnings.add(it) }
-                }
+            } else {
+                warnings.add("Post-copy patching was skipped because the migration script failed.")
             }
 
-            exportDiagnostics(sourcePkg, targetPkg, exitCode, errors, warnings, logLines)
-            buildResult(exitCode, errors, warnings, logLines)
+            exportDiagnostics(sourcePkg, targetPkg, exitCode, errors, warnings + patchFailures, logLines)
+            buildResult(exitCode, errors, warnings, patchFailures, logLines)
 
         } catch (e: Exception) {
             exportDiagnostics(
@@ -209,7 +219,7 @@ class DataMover(private val context: Context) {
 
     suspend fun listBackups(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
         try {
-            val res = RootHelper.exec("ls -d ${WORK_DIR}/backup_* 2>/dev/null | sort -r")
+            val res = RootHelper.exec("ls -d ${BrowserPaths.q(WORK_DIR)}/backup_* 2>/dev/null | sort -r")
             val pattern = Regex("""backup_(\d{8})_(\d{6})""")
             res.outputLines.mapNotNull { path ->
                 val match = pattern.find(path) ?: return@mapNotNull null
@@ -223,9 +233,9 @@ class DataMover(private val context: Context) {
 
     suspend fun clearBackups(): Int = withContext(Dispatchers.IO) {
         try {
-            val count = RootHelper.exec("ls -d ${WORK_DIR}/backup_* 2>/dev/null | wc -l").stdout.trim().toIntOrNull() ?: 0
+            val count = RootHelper.exec("ls -d ${BrowserPaths.q(WORK_DIR)}/backup_* 2>/dev/null | wc -l").stdout.trim().toIntOrNull() ?: 0
             if (count > 0) {
-                RootHelper.exec("rm -rf ${WORK_DIR}/backup_*")
+                RootHelper.exec("rm -rf ${BrowserPaths.q(WORK_DIR)}/backup_*")
             }
             count
         } catch (_: Exception) { 0 }
@@ -241,13 +251,16 @@ class DataMover(private val context: Context) {
 
     private suspend fun extractScripts(): Boolean = withContext(Dispatchers.IO) {
         try {
-            RootHelper.exec("mkdir -p '$SCRIPTS_DIR'")
+            RootHelper.exec("mkdir -p ${BrowserPaths.q(SCRIPTS_DIR)}")
             for (path in SCRIPT_FILES) {
                 val name = File(path).name
                 val target = "$SCRIPTS_DIR/$name"
                 val content = try { context.assets.open(path).bufferedReader().readText() } catch (e: Exception) { return@withContext false }
                 val tmp = File(context.cacheDir, "s_$name").apply { writeText(content) }
-                val result = RootHelper.execMultiple(listOf("cp -f '${tmp.absolutePath}' '$target'", "chmod 755 '$target'", "sed -i 's/\\r$//' '$target'"))
+                val cmd = "cp -f ${BrowserPaths.q(tmp.absolutePath)} ${BrowserPaths.q(target)} && " +
+                    "chmod 755 ${BrowserPaths.q(target)} && " +
+                    "sed -i 's/\\r$//' ${BrowserPaths.q(target)}"
+                val result = RootHelper.exec(cmd)
                 tmp.delete()
                 if (!result.success) return@withContext false
             }
@@ -261,7 +274,10 @@ class DataMover(private val context: Context) {
             val input = try { context.assets.open("bin/$abi/sqlite3") } catch (e: Exception) { return@withContext }
             val tmp = File(context.cacheDir, "sqlite3")
             tmp.outputStream().use { input.copyTo(it) }
-            RootHelper.execMultiple(listOf("cp -f '${tmp.absolutePath}' '$WORK_DIR/sqlite3'", "chmod 755 '$WORK_DIR/sqlite3'"))
+            RootHelper.exec(
+                "cp -f ${BrowserPaths.q(tmp.absolutePath)} ${BrowserPaths.q("$WORK_DIR/sqlite3")} && " +
+                    "chmod 755 ${BrowserPaths.q("$WORK_DIR/sqlite3")}"
+            )
             tmp.delete()
         } catch (_: Exception) { }
     }
@@ -271,6 +287,8 @@ class DataMover(private val context: Context) {
         val dst = BrowserPaths.chromiumProfile(dstPkg)
         if (dst != null) {
             val dstBaseName = dst.baseDir.substringAfterLast('/')
+            val srcBaseName = BrowserPaths.chromiumProfile(srcPkg)
+                ?.baseDir?.substringAfterLast('/') ?: dstBaseName
             // Secure Preferences is created lazily by Chromium. Its absence is
             // normal and must not turn a successful migration into a warning.
             if (BrowserPaths.exists(dst.securePreferences)) {
@@ -281,7 +299,7 @@ class DataMover(private val context: Context) {
             }
             if (BrowserPaths.exists(dst.preferences)) {
                 val result = jsonPatcher.patchPreferences(
-                    dst.preferences, srcPkg, dstPkg, dstBaseName, dstBaseName
+                    dst.preferences, srcPkg, dstPkg, srcBaseName, dstBaseName
                 )
                 if (!result.success) results.add(result)
                 val sanitized = jsonPatcher.sanitizeChromiumAccountState(dst.preferences)
@@ -410,9 +428,13 @@ class DataMover(private val context: Context) {
             )
         }
 
+        val packagePaths = target.mapNotNull { it.packagePath }
+            .filter { it.startsWith("/") }
+            .distinct()
+        val existingPackages = BrowserPaths.existsAll(packagePaths)
         val missingPackages = target.filter { ext ->
-            val path = ext.packagePath ?: return@filter false
-            path.startsWith("/") && !BrowserPaths.exists(path)
+            val path = ext.packagePath
+            path != null && path.startsWith("/") && path !in existingPackages
         }
         if (missingPackages.isNotEmpty()) {
             val names = missingPackages.take(6).joinToString(", ") { it.name }
@@ -474,7 +496,7 @@ class DataMover(private val context: Context) {
     private suspend fun findChromiumBase(pkg: String): String {
         val r = RootHelper.exec(
             """dd=""
-            for p in "/data/data/$pkg" "/data/user/0/$pkg"; do
+            for p in ${BrowserPaths.q("/data/data/$pkg")} ${BrowserPaths.q("/data/user/0/$pkg")}; do
                 [ -d "${'$'}p" ] && dd="${'$'}p" && break
             done
             [ -z "${'$'}dd" ] && exit 1
@@ -488,7 +510,7 @@ class DataMover(private val context: Context) {
     private suspend fun findGeckoProfile(pkg: String): String {
         val r = RootHelper.exec(
             """dd=""
-            for p in "/data/data/$pkg" "/data/user/0/$pkg"; do
+            for p in ${BrowserPaths.q("/data/data/$pkg")} ${BrowserPaths.q("/data/user/0/$pkg")}; do
                 [ -d "${'$'}p" ] && dd="${'$'}p" && break
             done
             [ -z "${'$'}dd" ] && exit 1
@@ -560,11 +582,11 @@ class DataMover(private val context: Context) {
         try {
             RootHelper.execMultiple(
                 listOf(
-                    "mkdir -p '$PUBLIC_LOG_DIR' 2>/dev/null || true",
-                    "cp -f '${tmp.absolutePath}' '$PUBLIC_LOG_DIR/diagnostic-latest.txt' 2>/dev/null || true",
-                    "cp -f '$LOG_FILE' '$PUBLIC_LOG_DIR/migration-latest.log' 2>/dev/null || true",
-                    "chmod 644 '$PUBLIC_LOG_DIR/diagnostic-latest.txt' " +
-                        "'$PUBLIC_LOG_DIR/migration-latest.log' 2>/dev/null || true"
+                    "mkdir -p ${BrowserPaths.q(PUBLIC_LOG_DIR)} 2>/dev/null || true",
+                    "cp -f ${BrowserPaths.q(tmp.absolutePath)} ${BrowserPaths.q("$PUBLIC_LOG_DIR/diagnostic-latest.txt")} 2>/dev/null || true",
+                    "cp -f ${BrowserPaths.q(LOG_FILE)} ${BrowserPaths.q("$PUBLIC_LOG_DIR/migration-latest.log")} 2>/dev/null || true",
+                    "chmod 644 ${BrowserPaths.q("$PUBLIC_LOG_DIR/diagnostic-latest.txt")} " +
+                        "${BrowserPaths.q("$PUBLIC_LOG_DIR/migration-latest.log")} 2>/dev/null || true"
                 )
             )
         } catch (_: Exception) { }
@@ -573,11 +595,34 @@ class DataMover(private val context: Context) {
 
     private fun progressPct(p: Int, e: BrowserType) = if (e == BrowserType.GECKO) intArrayOf(12,22,45,70,85,92).getOrElse(p){92} else intArrayOf(8,22,38,52,62,75,85,92).getOrElse(p){95}
     private suspend fun emitProgress(cb: suspend (MigrationResult.Progress) -> Unit, ph: Int, nm: String, d: String, pct: Int) = withContext(Dispatchers.Main) { cb(MigrationResult.Progress(ph, nm, d, pct)) }
-    private fun buildResult(exit: Int, errs: List<String>, warns: List<String>, lines: List<String>) =
-        if (exit == 0 && errs.isEmpty()) {
-            MigrationResult.Success("Migration successful!", warns, LOG_FILE)
-        } else {
-            val detail = (errs.take(6) + lines.takeLast(10)).joinToString("\n")
-            MigrationResult.Failure("Failed (exit=$exit)", detail, LOG_FILE)
+    private fun isBenignDiscoveryError(error: String): Boolean =
+        error.contains("PROFILE NOT FOUND")
+
+    private fun buildResult(
+        exit: Int,
+        errs: List<String>,
+        warns: List<String>,
+        patchFailures: List<String>,
+        lines: List<String>
+    ): MigrationResult {
+        val hardScriptErrors = errs.filterNot { isBenignDiscoveryError(it) }
+        return when {
+            exit != 0 -> {
+                val detail = (hardScriptErrors.take(6) + errs.take(2) + lines.takeLast(10))
+                    .distinct().joinToString("\n")
+                MigrationResult.Failure("Failed (exit=$exit)", detail, LOG_FILE)
+            }
+            patchFailures.isNotEmpty() || hardScriptErrors.isNotEmpty() -> MigrationResult.Partial(
+                message = "The main data was copied, but some items need attention.",
+                successItems = listOf("Profile data copied to the target."),
+                failedItems = (patchFailures + hardScriptErrors).distinct(),
+                logPath = LOG_FILE
+            )
+            else -> MigrationResult.Success(
+                "Migration successful!",
+                warns.distinct(),
+                LOG_FILE
+            )
         }
+    }
 }

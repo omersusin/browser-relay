@@ -20,26 +20,36 @@ class JsonPatcher(private val context: Context) {
 
     private suspend fun rootReadFile(path: String): String? =
         withContext(Dispatchers.IO) {
-            val result = RootHelper.exec("cat '$path' 2>/dev/null")
+            val result = RootHelper.exec("cat ${BrowserPaths.q(path)} 2>/dev/null")
             if (result.success && result.stdout.isNotBlank()) result.stdout else null
         }
 
     private suspend fun rootWriteFile(path: String, content: String): Boolean =
         withContext(Dispatchers.IO) {
+            val stamp = System.currentTimeMillis()
+            val tempFile = File(context.cacheDir, "jpatch_$stamp.tmp")
             try {
-                val stamp = System.currentTimeMillis()
-                val tempFile = File(context.cacheDir, "jpatch_$stamp.tmp")
                 tempFile.writeText(content, Charsets.UTF_8)
-
-                val result = RootHelper.execMultiple(listOf(
-                    "cp -f '${tempFile.absolutePath}' '$path'",
-                    "chmod 600 '$path'"
-                ))
-
-                tempFile.delete()
+                val destTmp = "$path.trestle-tmp"
+                val qTmp = BrowserPaths.q(tempFile.absolutePath)
+                val qDest = BrowserPaths.q(path)
+                val qDestTmp = BrowserPaths.q(destTmp)
+                // One chained command: a failed copy must not be masked by a
+                // later chmod succeeding on the old file. Write beside the
+                // destination, preserve its owner, then rename atomically.
+                val cmd = "cp -f $qTmp $qDestTmp && chmod 600 $qDestTmp && " +
+                    "(test ! -e $qDest || chown \"\$(stat -c '%u:%g' $qDest)\" $qDestTmp) && " +
+                    "(command -v restorecon >/dev/null 2>&1 && restorecon $qDestTmp || true) && " +
+                    "mv -f $qDestTmp $qDest"
+                val result = RootHelper.exec(cmd)
+                if (!result.success) {
+                    RootHelper.exec("rm -f $qDestTmp 2>/dev/null || true")
+                }
                 result.success
             } catch (_: Exception) {
                 false
+            } finally {
+                try { tempFile.delete() } catch (_: Exception) { }
             }
         }
 
@@ -248,7 +258,9 @@ class JsonPatcher(private val context: Context) {
             val srcContent = rootReadFile(srcPrefsPath)
                 ?: return@withContext PatchResult(false, "Source prefs.js could not be read")
 
-            var dstContent = rootReadFile(dstPrefsPath) ?: ""
+            val dstContent0 = rootReadFile(dstPrefsPath)
+                ?: return@withContext PatchResult(false, "Target prefs.js could not be read")
+            var dstContent = dstContent0
 
             val targetPrefs = listOf(
                 "extensions.webextensions.uuids",
@@ -260,7 +272,7 @@ class JsonPatcher(private val context: Context) {
             var injectedCount = 0
 
             for (prefName in targetPrefs) {
-                val srcLine = srcContent.lines().find {
+                val srcLine = srcContent.lines().lastOrNull {
                     it.trimStart().startsWith("user_pref(\"$prefName\"")
                 } ?: continue
 

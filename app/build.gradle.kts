@@ -11,8 +11,8 @@ android {
         applicationId = "com.browserrelay.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 21
-        versionName = "2.2.9"
+        versionCode = 22
+        versionName = "2.3.0"
     }
 
     signingConfigs {
@@ -83,4 +83,5 @@ dependencies {
     // Using libraries here avoids shipping or invoking a native binary.
     implementation("org.iq80.leveldb:leveldb:0.9")
     implementation("org.iq80.snappy:snappy:0.4")
+    testImplementation("junit:junit:4.13.2")
 }

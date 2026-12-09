@@ -41,6 +41,7 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.shape.MaterialShapes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -78,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private var preflightJob: Job? = null
     private var extensionJob: Job? = null
     private var migrationJob: Job? = null
+    private var accessJob: Job? = null
 
     private var currentScreen = SCREEN_HOME
     private var extensionsFromResult = false
@@ -91,6 +93,11 @@ class MainActivity : AppCompatActivity() {
     private var lastResult: MigrationResult? = null
 
     private val logBuilder = SpannableStringBuilder()
+    private var logFlushScheduled = false
+    private val logFlushRunnable = Runnable {
+        logFlushScheduled = false
+        flushLog()
+    }
 
     private val cPrimary by lazy { ContextCompat.getColor(this, R.color.md_primary) }
     private val cOnPrimaryContainer by lazy { ContextCompat.getColor(this, R.color.md_on_primary_container) }
@@ -132,6 +139,8 @@ class MainActivity : AppCompatActivity() {
         preflightJob?.cancel()
         extensionJob?.cancel()
         migrationJob?.cancel()
+        accessJob?.cancel()
+        if (::b.isInitialized) b.screenProgress.txtLog.removeCallbacks(logFlushRunnable)
         ShizukuShell.release()
         super.onDestroy()
     }
@@ -315,6 +324,21 @@ class MainActivity : AppCompatActivity() {
         b.screenReview.btnReviewCancel.setOnClickListener { showScreen(SCREEN_HOME, forward = false) }
         b.screenReview.btnStart.setOnClickListener { startMigration() }
         b.screenReview.btnAccountHelp.setOnClickListener { showAccountHelp() }
+        b.screenReview.rowOpenTabs.setOnClickListener {
+            b.screenReview.switchTabs.isChecked = !b.screenReview.switchTabs.isChecked
+        }
+        b.screenReview.rowExtensions.setOnClickListener {
+            if (b.screenReview.switchExtensions.isEnabled) {
+                b.screenReview.switchExtensions.isChecked =
+                    !b.screenReview.switchExtensions.isChecked
+            }
+        }
+        b.screenReview.rowReviewAccount.setOnClickListener {
+            if (b.screenReview.switchAccount.isEnabled) {
+                b.screenReview.switchAccount.isChecked =
+                    !b.screenReview.switchAccount.isChecked
+            }
+        }
 
         b.screenProgress.btnToggleLog.setOnClickListener { toggleLog() }
 
@@ -470,6 +494,8 @@ class MainActivity : AppCompatActivity() {
         val meta = if (isSource) b.screenHome.txtSourceMeta else b.screenHome.txtTargetMeta
         val image = if (isSource) b.screenHome.imgSourceIcon else b.screenHome.imgTargetIcon
         val frame = if (isSource) b.screenHome.sourceIconFrame else b.screenHome.targetIconFrame
+        val card = if (isSource) b.screenHome.cardSource else b.screenHome.cardTarget
+        image.contentDescription = null
 
         if (browser == null) {
             label.text = getString(R.string.no_browser_selected)
@@ -479,6 +505,7 @@ class MainActivity : AppCompatActivity() {
             image.setImageResource(R.drawable.ic_browser)
             image.imageTintList = ColorStateList.valueOf(cPrimary)
             frame.backgroundTintList = null
+            card.contentDescription = label.text.toString() + ". " + meta.text.toString()
         } else {
             val icon = browser.icon
             if (icon != null) {
@@ -495,6 +522,7 @@ class MainActivity : AppCompatActivity() {
                 browser.packageName
             )
             frame.backgroundTintList = null
+            card.contentDescription = label.text.toString() + ". " + meta.text.toString()
         }
     }
 
@@ -604,8 +632,13 @@ class MainActivity : AppCompatActivity() {
                 if (icon != null) {
                     item.imgBrowserIcon.setImageDrawable(icon)
                 }
-                item.imgBrowserCheck.visibility =
-                    if (browser.packageName == selected?.packageName) View.VISIBLE else View.GONE
+                val isSelected = browser.packageName == selected?.packageName
+                item.imgBrowserCheck.visibility = if (isSelected) View.VISIBLE else View.GONE
+                item.root.isSelected = isSelected
+                item.root.contentDescription =
+                    browser.label + ", " + browser.packageName + ", " +
+                        engineLabel(browser.type) +
+                        (if (isSelected) ", " + getString(R.string.browser_selected) else "")
                 item.root.setOnClickListener {
                     selectBrowser(isSource, browser)
                     dialog.dismiss()
@@ -643,7 +676,8 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------
 
     private fun refreshAccessState(force: Boolean = false) {
-        lifecycleScope.launch {
+        accessJob?.cancel()
+        accessJob = lifecycleScope.launch {
             if (force) RootHelper.invalidateRootCache()
             val root = RootHelper.checkRoot()
             val label = RootHelper.accessLabel()
@@ -920,6 +954,8 @@ class MainActivity : AppCompatActivity() {
                 mover.migrate(source.packageName, target.packageName, options) { progress ->
                     updateProgress(progress)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 MigrationResult.Failure(
                     "Unexpected error: ${e.message}",
@@ -932,6 +968,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetProgress() {
+        b.screenProgress.txtLog.removeCallbacks(logFlushRunnable)
+        logFlushScheduled = false
         logBuilder.clear()
         b.screenProgress.txtLog.text = ""
         b.screenProgress.scrollLog.visibility = View.GONE
@@ -980,16 +1018,27 @@ class MainActivity : AppCompatActivity() {
             start + text.length,
             Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
         )
-        if (logBuilder.length > 160_000) {
-            logBuilder.delete(0, 40_000)
+        if (logBuilder.length > 64_000) {
+            logBuilder.delete(0, 16_000)
         }
+        if (b.screenProgress.scrollLog.visibility == View.VISIBLE && !logFlushScheduled) {
+            logFlushScheduled = true
+            b.screenProgress.txtLog.postDelayed(logFlushRunnable, 100L)
+        }
+    }
+
+    private fun flushLog() {
+        if (isFinishing || isDestroyed) return
         b.screenProgress.txtLog.text = logBuilder
-        b.screenProgress.scrollLog.post {
-            b.screenProgress.scrollLog.fullScroll(View.FOCUS_DOWN)
+        if (b.screenProgress.scrollLog.visibility == View.VISIBLE) {
+            b.screenProgress.scrollLog.post {
+                b.screenProgress.scrollLog.fullScroll(View.FOCUS_DOWN)
+            }
         }
     }
 
     private fun finishMigration(result: MigrationResult) {
+        if (isFinishing || isDestroyed) return
         lastResult = result
         saveHistory(result)
         val elapsed = System.currentTimeMillis() - migrationStartedAt
@@ -1012,6 +1061,7 @@ class MainActivity : AppCompatActivity() {
             else -> getString(R.string.result_success)
         }
         b.screenResult.txtResultTitle.text = title
+        b.screenResult.txtResultTitle.announceForAccessibility(title)
 
         val description = when (val r = result) {
             is MigrationResult.Success -> buildString {
@@ -1145,7 +1195,7 @@ class MainActivity : AppCompatActivity() {
         val text = logBuilder.toString().ifBlank { getString(R.string.progress_subtitle) }
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.log_title)
-            .setMessage(text.take(24_000))
+            .setMessage(text.takeLast(24_000))
             .setPositiveButton(R.string.close, null)
             .show()
     }
@@ -1166,12 +1216,18 @@ class MainActivity : AppCompatActivity() {
         val target = targetBrowser ?: return
         extensionJob?.cancel()
         extensionJob = lifecycleScope.launch {
-            val preview = BrowserInspector.extensions(
-                source.packageName,
-                source.type,
-                target.packageName,
-                target.type
-            )
+            val preview = try {
+                BrowserInspector.extensions(
+                    source.packageName,
+                    source.type,
+                    target.packageName,
+                    target.type
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                BrowserInspector.ExtensionPreview(null, e.message)
+            }
             if (isActive && currentPairIs(source, target)) {
                 extensionPreview = preview
                 updateExtensionCount()
@@ -1203,7 +1259,8 @@ class MainActivity : AppCompatActivity() {
 
         val targetType = targetBrowser?.type ?: report.source.first().engine
         val matchById = report.matched.associate { it.first.id to it.second }
-        report.source.forEach { extension ->
+        val visibleExtensions = report.source.take(200)
+        visibleExtensions.forEach { extension ->
             val item = ItemExtensionBinding.inflate(
                 layoutInflater,
                 container,
@@ -1241,8 +1298,18 @@ class MainActivity : AppCompatActivity() {
                 openUrl(ExtensionMigrator.storeLink(extension.name, targetType))
             }
             item.btnExtStore.setOnClickListener { openStore() }
-            item.cardExtension.setOnClickListener { openStore() }
             container.addView(item.root)
+        }
+        if (report.source.size > visibleExtensions.size) {
+            container.addView(TextView(this).apply {
+                text = getString(
+                    R.string.extensions_source_count,
+                    report.source.size - visibleExtensions.size
+                )
+                setTextColor(cOnSurfaceVariant)
+                textSize = 12f
+                setPadding(8, 12, 8, 12)
+            })
         }
     }
 
@@ -1475,9 +1542,9 @@ class MainActivity : AppCompatActivity() {
             if (visible) R.string.log_show else R.string.log_hide
         )
         if (!visible) {
-            b.screenProgress.scrollLog.post {
-                b.screenProgress.scrollLog.fullScroll(View.FOCUS_DOWN)
-            }
+            b.screenProgress.txtLog.removeCallbacks(logFlushRunnable)
+            logFlushScheduled = false
+            flushLog()
         }
     }
 

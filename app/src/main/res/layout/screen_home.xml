@@ -131,7 +131,7 @@
                 android:id="@+id/btnAccess"
                 style="@style/Widget.BrowserRelay.Button.Text"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:minWidth="0dp"
                 android:text="@string/access_grant"
                 android:textColor="@color/md_primary"
@@ -168,7 +168,7 @@
                         android:layout_width="25dp"
                         android:layout_height="25dp"
                         android:layout_gravity="center"
-                        android:contentDescription="@string/source"
+                        android:contentDescription="@null"
                         android:src="@drawable/ic_browser" />
                 </FrameLayout>
 
@@ -186,7 +186,7 @@
                         android:letterSpacing="0.12"
                         android:text="@string/source"
                         android:textColor="@color/md_on_surface_variant"
-                        android:textSize="9sp" />
+                        android:textSize="11sp" />
 
                     <TextView
                         android:id="@+id/txtSourceLabel"
@@ -219,7 +219,7 @@
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -237,8 +237,8 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSwap"
                 style="@style/Widget.BrowserRelay.IconButton"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:contentDescription="@string/swap"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
@@ -284,7 +284,7 @@
                         android:layout_width="25dp"
                         android:layout_height="25dp"
                         android:layout_gravity="center"
-                        android:contentDescription="@string/target"
+                        android:contentDescription="@null"
                         android:src="@drawable/ic_browser" />
                 </FrameLayout>
 
@@ -302,7 +302,7 @@
                         android:letterSpacing="0.12"
                         android:text="@string/target"
                         android:textColor="@color/md_on_surface_variant"
-                        android:textSize="9sp" />
+                        android:textSize="11sp" />
 
                     <TextView
                         android:id="@+id/txtTargetLabel"

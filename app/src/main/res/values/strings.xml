@@ -231,4 +231,5 @@
     <string name="history_complete">Complete</string>
     <string name="history_partial">Partial</string>
     <string name="history_failed">Failed</string>
+    <string name="browser_selected">selected</string>
 </resources>

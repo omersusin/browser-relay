@@ -88,7 +88,8 @@ internal object CrossEngineConverter {
         val root = try { JSONObject(raw) } catch (_: Exception) { return result }
         val roots = root.optJSONObject("roots") ?: return result
 
-        fun walk(node: JSONObject, path: List<String>) {
+        fun walk(node: JSONObject, path: List<String>, depth: Int = 0) {
+            if (depth > 64) return
             val type = node.optString("type")
             if (type == "url") {
                 val url = node.optString("url", "")
@@ -109,7 +110,7 @@ internal object CrossEngineConverter {
             val next = if (name.isEmpty()) path else path + name
             val children = node.optJSONArray("children") ?: return
             for (i in 0 until children.length()) {
-                children.optJSONObject(i)?.let { walk(it, next) }
+                children.optJSONObject(i)?.let { walk(it, next, depth + 1) }
             }
         }
 
@@ -920,24 +921,26 @@ internal object CrossEngineConverter {
 
     private fun maxChromiumId(node: JSONObject): Long {
         var max = 0L
-        fun walk(obj: JSONObject) {
+        fun walk(obj: JSONObject, depth: Int = 0) {
+            if (depth > 64) return
             obj.optString("id").toLongOrNull()?.let { if (it > max) max = it }
             val children = obj.optJSONArray("children") ?: return
             for (i in 0 until children.length()) {
-                children.optJSONObject(i)?.let { walk(it) }
+                children.optJSONObject(i)?.let { walk(it, depth + 1) }
             }
         }
         walk(node)
         return max
     }
 
-    private fun collectChromiumUrls(node: JSONObject, out: MutableSet<String>) {
+    private fun collectChromiumUrls(node: JSONObject, out: MutableSet<String>, depth: Int = 0) {
+        if (depth > 64) return
         if (node.optString("type") == "url") {
             node.optString("url").takeIf { it.isNotBlank() }?.let { out.add(it) }
         }
         val children = node.optJSONArray("children") ?: return
         for (i in 0 until children.length()) {
-            children.optJSONObject(i)?.let { collectChromiumUrls(it, out) }
+            children.optJSONObject(i)?.let { collectChromiumUrls(it, out, depth + 1) }
         }
     }
 
@@ -1357,6 +1360,8 @@ internal object CrossEngineConverter {
 
     private fun isImportableUrl(url: String): Boolean {
         val u = url.trim()
+        if (u.isEmpty() || u.length > 8_192) return false
+        if (u.any { it.isWhitespace() || it.isISOControl() }) return false
         return u.startsWith("http://", true) ||
             u.startsWith("https://", true) ||
             u.startsWith("ftp://", true)
@@ -1600,7 +1605,8 @@ internal object CrossEngineConverter {
         }
     }
 
-    private fun repairChromiumBookmarkDates(node: JSONObject) {
+    private fun repairChromiumBookmarkDates(node: JSONObject, depth: Int = 0) {
+        if (depth > 64) return
         for (key in listOf("date_added", "date_modified", "date_last_used")) {
             val raw = node.optString(key).toLongOrNull() ?: continue
             if (raw <= 0) continue
@@ -1611,7 +1617,7 @@ internal object CrossEngineConverter {
         }
         val children = node.optJSONArray("children") ?: return
         for (i in 0 until children.length()) {
-            children.optJSONObject(i)?.let { repairChromiumBookmarkDates(it) }
+            children.optJSONObject(i)?.let { repairChromiumBookmarkDates(it, depth + 1) }
         }
     }
 
