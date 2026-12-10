@@ -244,6 +244,15 @@ main() {
     # ---- PHASE 1 ----
     log_info "PHASE 1: DATABASE MIGRATION"
 
+    # Keep the target's original preference files so the post-copy merge can
+    # put back target-only extension registrations (the source files replace
+    # the whole JSON document).
+    for pf in Preferences "Secure Preferences"; do
+        if [ -f "${dst_profile}/${pf}" ]; then
+            cp -f "${dst_profile}/${pf}" "${dst_profile}/${pf}.trestle-target" 2>/dev/null || true
+        fi
+    done
+
     safe_cp "${src_profile}/Preferences" "${dst_profile}/Preferences" "Preferences"
     safe_cp "${src_profile}/Secure Preferences" "${dst_profile}/Secure Preferences" "Secure Preferences"
 
@@ -347,7 +356,10 @@ main() {
         log_info "Target Local State is absent; the target will create its own on first launch"
     fi
 
-    for jf in "${dst_base}/Local State" "${dst_profile}/Preferences" "${dst_profile}/Secure Preferences"; do
+    # Secure Preferences is deliberately not rewritten here. Its extension
+    # entries are covered by HMACs; changing the JSON invalidates them and
+    # Chromium then removes the very extensions we are migrating.
+    for jf in "${dst_base}/Local State" "${dst_profile}/Preferences"; do
         if [ -f "$jf" ] && grep -q "$SRC" "$jf" 2>/dev/null; then
             cp -f "$jf" "${jf}.bak" 2>/dev/null
             sed -i "s|/data/data/${SRC}/|/data/data/${DST}/|g" "$jf" 2>/dev/null
@@ -361,11 +373,15 @@ main() {
     done
 
     if [ -f "${dst_profile}/Secure Preferences" ]; then
-        # Keep the file valid JSON. Deleting lines would blank a minified file;
-        # an empty HMAC makes Chromium reset its protected preferences safely.
-        sed -i 's/"super_mac":"[^"]*"/"super_mac":""/g' "${dst_profile}/Secure Preferences" 2>/dev/null
-        sed -i 's/"mac":"[^"]*"/"mac":""/g' "${dst_profile}/Secure Preferences" 2>/dev/null
-        log_ok "Secure Prefs HMAC cleaned"
+        # Validate only. Blanking the HMACs or deleting "protection" makes
+        # every protected preference untrusted, including extensions.settings,
+        # so Chromium resets migrated extensions on first launch.
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
+                "${dst_profile}/Secure Preferences" 2>/dev/null \
+                && log_ok "Secure Prefs JSON valid" \
+                || log_warn "Secure Prefs is not valid JSON; leaving it for the Kotlin repair pass"
+        fi
     fi
 
     # ---- PHASE 5 ----

@@ -123,75 +123,86 @@ internal object ExtensionMigrator {
     suspend fun collectGecko(profile: GeckoProfile): List<Extension> {
         val roots = listOf(profile.profileDir, profile.filesDir)
             .filterNotNull().distinct()
-        val extensionsJson = roots.asSequence()
-            .map { "$it/extensions.json" }
-            .firstOrNull { BrowserPaths.exists(it) }
 
         val result = mutableListOf<Extension>()
         val seen = mutableSetOf<String>()
 
-        if (extensionsJson != null) {
-            val raw = readRootText(extensionsJson)
-            if (raw != null) {
-                try {
-                    val addons = JSONObject(raw).optJSONArray("addons") ?: JSONArray()
-                    for (i in 0 until addons.length()) {
-                        val addon = addons.optJSONObject(i) ?: continue
-                        if (addon.optString("type") != "extension") continue
-                        val id = addon.optString("id")
-                        if (id.isBlank() || isSystemExtension(id, addon.optString("location"))) {
-                            continue
-                        }
-                        if (!seen.add(id)) continue
-                        val locale = addon.optJSONObject("defaultLocale")
-                        val name = locale?.optString("name")
-                            ?.takeIf { it.isNotBlank() }
-                            ?: addon.optString("name").takeIf { it.isNotBlank() }
-                            ?: id
-                        val path = addon.optString("path").takeIf { it.isNotBlank() }
-                        val active = addon.optBoolean("active", true)
-                        result.add(
-                            Extension(
-                                id = id,
-                                name = name,
-                                version = addon.optString("version", ""),
-                                engine = BrowserType.GECKO,
-                                packagePath = path,
-                                dataPaths = geckoDataPaths(roots, id),
-                                enabled = active
-                            )
-                        )
+        // Read every manifest, not just the first one. Fenix normally keeps
+        // extensions.json in the profile, but some forks leave an empty
+        // profile manifest and store the real one under files/.
+        for (root in roots) {
+            val extensionsJson = "$root/extensions.json"
+            if (!BrowserPaths.exists(extensionsJson)) continue
+            val raw = readRootText(extensionsJson) ?: continue
+            try {
+                val addons = JSONObject(raw).optJSONArray("addons") ?: JSONArray()
+                for (i in 0 until addons.length()) {
+                    val addon = addons.optJSONObject(i) ?: continue
+                    if (addon.optString("type") != "extension") continue
+                    val id = addon.optString("id")
+                    if (id.isBlank() || isSystemExtension(id, addon.optString("location"))) {
+                        continue
                     }
-                } catch (_: Exception) {
-                    // Fall through to the loose extensions directory scan.
-                }
-            }
-        }
-
-        // Some builds have XPI files but no readable extensions.json.
-        if (result.isEmpty()) {
-            for (root in roots) {
-                val extDir = "$root/extensions"
-                if (!BrowserPaths.exists(extDir)) continue
-                val files = RootHelper.exec(
-                    "find ${BrowserPaths.q(extDir)} -maxdepth 1 -type f " +
-                        "\\( -name '*.xpi' -o -name '*.json' \\) 2>/dev/null"
-                ).outputLines.filter { it.startsWith("/") }
-                for (path in files) {
-                    val file = path.substringAfterLast('/')
-                    val id = file.substringBefore(".").ifBlank { file }
-                    if (!seen.add(id)) continue
+                    val locale = addon.optJSONObject("defaultLocale")
+                    val name = locale?.optString("name")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: addon.optString("name").takeIf { it.isNotBlank() }
+                        ?: id
+                    val path = addon.optString("path").takeIf { it.isNotBlank() }
+                    val active = addon.optBoolean("active", true)
+                    if (!seen.add(id)) {
+                        // A later root may know the real XPI path even when
+                        // the first manifest entry omitted it. Upgrade rather
+                        // than reporting an extension with no package.
+                        val index = result.indexOfFirst { it.id == id }
+                        if (index >= 0 && result[index].packagePath == null && path != null) {
+                            result[index] = result[index].copy(packagePath = path)
+                        }
+                        continue
+                    }
                     result.add(
                         Extension(
                             id = id,
-                            name = id,
-                            version = "",
+                            name = name,
+                            version = addon.optString("version", ""),
                             engine = BrowserType.GECKO,
                             packagePath = path,
-                            dataPaths = geckoDataPaths(roots, id)
+                            dataPaths = geckoDataPaths(roots, id),
+                            enabled = active
                         )
                     )
                 }
+            } catch (_: Exception) {
+                // Keep scanning the other root and the loose XPI fallback.
+            }
+        }
+
+        // Some builds have XPI files but no readable extensions.json, and a
+        // manifest can omit an add-on that is still present on disk. Scan
+        // every root for XPIs that are not in a manifest yet.
+        for (root in roots) {
+            val extDir = "$root/extensions"
+            if (!BrowserPaths.exists(extDir)) continue
+            val files = RootHelper.exec(
+                "find ${BrowserPaths.q(extDir)} -maxdepth 1 -type f " +
+                    "-name '*.xpi' 2>/dev/null"
+            ).outputLines.filter { it.startsWith("/") }
+            for (path in files) {
+                val file = path.substringAfterLast('/')
+                // Add-on IDs commonly contain dots (uBlock0@raymondhill.net),
+                // so only strip the .xpi suffix.
+                val id = file.removeSuffix(".xpi").ifBlank { file }
+                if (!seen.add(id)) continue
+                result.add(
+                    Extension(
+                        id = id,
+                        name = id,
+                        version = "",
+                        engine = BrowserType.GECKO,
+                        packagePath = path,
+                        dataPaths = geckoDataPaths(roots, id)
+                    )
+                )
             }
         }
         return result.sortedBy { it.name.lowercase(Locale.US) }

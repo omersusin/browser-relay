@@ -1530,6 +1530,241 @@ internal object CrossEngineConverter {
         if (value <= 0) 0L else if (androidPlaces) value else value * 1000L
 
     /**
+     * Restored tabs are opened with VIEW intents, which makes the target
+     * insert a brand-new history visit at migration time. Replace that visit
+     * with the tab's original access time so the imported history keeps the
+     * dates the user actually browsed. Only visits newer than [sinceMillis]
+     * and belonging to one of [tabs] are touched.
+     *
+     * Returns the number of history rows repaired. The target browser must be
+     * stopped; the caller copies the database out and back.
+     */
+    fun repairGeckoTabVisits(
+        placesPath: String,
+        tabs: List<TabVisit>,
+        sinceMillis: Long
+    ): Int {
+        if (tabs.isEmpty() || sinceMillis <= 0) return 0
+        val db = try {
+            SQLiteDatabase.openDatabase(placesPath, null, SQLiteDatabase.OPEN_READWRITE)
+        } catch (_: Exception) {
+            return 0
+        }
+        try {
+            val placeCols = columns(db, "moz_places")
+            val visitCols = columns(db, "moz_historyvisits")
+            if ("visit_date" !in visitCols || "place_id" !in visitCols) return 0
+            val androidPlaces = isAndroidPlaces(placeCols, visitCols)
+            val sinceRaw = geckoUnixMicrosToRaw(sinceMillis * 1000L, androidPlaces)
+            if (sinceRaw <= 0) return 0
+
+            val maxValid = System.currentTimeMillis() + 86_400_000L
+            var repaired = 0
+            db.beginTransaction()
+            try {
+                for (tab in tabs) {
+                    if (tab.lastAccessMillis !in 946_684_800_000L..maxValid) continue
+                    val placeId = queryLong(
+                        db, "SELECT id FROM moz_places WHERE url=?",
+                        arrayOf(tab.url)
+                    ) ?: continue
+                    val desired = geckoUnixMicrosToRaw(
+                        tab.lastAccessMillis * 1000L, androidPlaces
+                    )
+                    if (desired <= 0) continue
+
+                    val newRows = mutableListOf<Long>()
+                    db.rawQuery(
+                        "SELECT id FROM moz_historyvisits " +
+                            "WHERE place_id=? AND visit_date>=? ORDER BY id",
+                        arrayOf(placeId.toString(), sinceRaw.toString())
+                    ).use { c ->
+                        while (c.moveToNext()) newRows.add(c.getLong(0))
+                    }
+                    if (newRows.isEmpty()) continue
+
+                    val existing = queryLong(
+                        db,
+                        "SELECT id FROM moz_historyvisits " +
+                            "WHERE place_id=? AND visit_date=? LIMIT 1",
+                        arrayOf(placeId.toString(), desired.toString())
+                    )
+                    if (existing != null) {
+                        // The imported history already has this exact visit.
+                        // Keep it and drop only the duplicate created by the
+                        // tab launch; never delete the imported row.
+                        for (id in newRows) {
+                            if (id == existing) continue
+                            db.delete("moz_historyvisits", "id=?", arrayOf(id.toString()))
+                        }
+                    } else {
+                        db.update(
+                            "moz_historyvisits",
+                            ContentValues().apply { put("visit_date", desired) },
+                            "id=?",
+                            arrayOf(newRows.first().toString())
+                        )
+                        for (id in newRows.drop(1)) {
+                            db.delete("moz_historyvisits", "id=?", arrayOf(id.toString()))
+                        }
+                    }
+                    repaired++
+
+                    if (androidPlaces) {
+                        if ("visit_count_local" in placeCols) {
+                            db.execSQL(
+                                "UPDATE moz_places SET visit_count_local=" +
+                                    "(SELECT COUNT(*) FROM moz_historyvisits WHERE place_id=?) " +
+                                    "WHERE id=?",
+                                arrayOf<Any>(placeId, placeId)
+                            )
+                        }
+                        if ("last_visit_date_local" in placeCols) {
+                            db.execSQL(
+                                "UPDATE moz_places SET last_visit_date_local=COALESCE(" +
+                                    "(SELECT MAX(visit_date) FROM moz_historyvisits WHERE place_id=?),0) " +
+                                    "WHERE id=?",
+                                arrayOf<Any>(placeId, placeId)
+                            )
+                        }
+                    } else {
+                        if ("visit_count" in placeCols) {
+                            db.execSQL(
+                                "UPDATE moz_places SET visit_count=" +
+                                    "(SELECT COUNT(*) FROM moz_historyvisits WHERE place_id=?) " +
+                                    "WHERE id=?",
+                                arrayOf<Any>(placeId, placeId)
+                            )
+                        }
+                        if ("last_visit_date" in placeCols) {
+                            db.execSQL(
+                                "UPDATE moz_places SET last_visit_date=COALESCE(" +
+                                    "(SELECT MAX(visit_date) FROM moz_historyvisits WHERE place_id=?),0) " +
+                                    "WHERE id=?",
+                                arrayOf<Any>(placeId, placeId)
+                            )
+                        }
+                    }
+                    if ("frecency" in placeCols) {
+                        db.execSQL(
+                            "UPDATE moz_places SET frecency=-1 WHERE id=?",
+                            arrayOf<Any>(placeId)
+                        )
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            try { db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)") } catch (_: Exception) {}
+            return repaired
+        } catch (_: Exception) {
+            return 0
+        } finally {
+            db.close()
+        }
+    }
+
+    /**
+     * Chromium counterpart of [repairGeckoTabVisits]. Chromium's History is
+     * microseconds since 1601; the newly created visit is moved to the tab's
+     * original access time and the URL counters are recomputed.
+     */
+    fun repairChromiumTabVisits(
+        historyPath: String,
+        tabs: List<TabVisit>,
+        sinceMillis: Long
+    ): Int {
+        if (tabs.isEmpty() || sinceMillis <= 0) return 0
+        val db = try {
+            SQLiteDatabase.openDatabase(
+                historyPath, null,
+                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+        } catch (_: Exception) {
+            return 0
+        }
+        try {
+            val urlCols = columns(db, "urls")
+            val visitCols = columns(db, "visits")
+            if ("visit_time" !in visitCols || "url" !in visitCols) return 0
+            val sinceRaw = sinceMillis * 1000L + CHROME_EPOCH_OFFSET
+
+            val maxValid = System.currentTimeMillis() + 86_400_000L
+            var repaired = 0
+            db.beginTransaction()
+            try {
+                for (tab in tabs) {
+                    if (tab.lastAccessMillis !in 946_684_800_000L..maxValid) continue
+                    val urlId = queryLong(
+                        db, "SELECT id FROM urls WHERE url=?", arrayOf(tab.url)
+                    ) ?: continue
+                    val desired = tab.lastAccessMillis * 1000L + CHROME_EPOCH_OFFSET
+                    if (desired <= 0) continue
+
+                    val newRows = mutableListOf<Long>()
+                    db.rawQuery(
+                        "SELECT id FROM visits WHERE url=? AND visit_time>=? ORDER BY id",
+                        arrayOf(urlId.toString(), sinceRaw.toString())
+                    ).use { c ->
+                        while (c.moveToNext()) newRows.add(c.getLong(0))
+                    }
+                    if (newRows.isEmpty()) continue
+
+                    val existing = queryLong(
+                        db,
+                        "SELECT id FROM visits WHERE url=? AND visit_time=? LIMIT 1",
+                        arrayOf(urlId.toString(), desired.toString())
+                    )
+                    if (existing != null) {
+                        // Keep the visit imported from the source history and
+                        // remove only the duplicate written by the tab open.
+                        for (id in newRows) {
+                            if (id == existing) continue
+                            db.delete("visits", "id=?", arrayOf(id.toString()))
+                        }
+                    } else {
+                        db.update(
+                            "visits",
+                            ContentValues().apply { put("visit_time", desired) },
+                            "id=?",
+                            arrayOf(newRows.first().toString())
+                        )
+                        for (id in newRows.drop(1)) {
+                            db.delete("visits", "id=?", arrayOf(id.toString()))
+                        }
+                    }
+                    repaired++
+
+                    if ("visit_count" in urlCols) {
+                        db.execSQL(
+                            "UPDATE urls SET visit_count=" +
+                                "(SELECT COUNT(*) FROM visits WHERE url=?) WHERE id=?",
+                            arrayOf<Any>(urlId, urlId)
+                        )
+                    }
+                    if ("last_visit_time" in urlCols) {
+                        db.execSQL(
+                            "UPDATE urls SET last_visit_time=COALESCE(" +
+                                "(SELECT MAX(visit_time) FROM visits WHERE url=?),0) WHERE id=?",
+                            arrayOf<Any>(urlId, urlId)
+                        )
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            try { db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)") } catch (_: Exception) {}
+            return repaired
+        } catch (_: Exception) {
+            return 0
+        } finally {
+            db.close()
+        }
+    }
+
+    /**
      * Repairs data written by older Trestle versions. Android Places columns
      * are milliseconds, so microsecond values from 2.2.4 are recognizable by
      * magnitude; the same applies to Chrome's 1601-epoch rows. Values that

@@ -16,11 +16,16 @@ import java.nio.charset.StandardCharsets
  */
 internal object TabMigrator {
 
+    /** Windows/Chromium epoch (1601-01-01) offset in microseconds. */
+    private const val WINDOWS_EPOCH_OFFSET_MICROS = 11_644_473_600_000_000L
+
     data class OpenTab(
         val url: String,
         val title: String,
         val windowIndex: Int,
-        val tabIndex: Int
+        val tabIndex: Int,
+        /** Original tab access time, Unix milliseconds; 0 when unknown. */
+        val lastAccessMillis: Long = 0
     )
 
     data class ReadResult(
@@ -31,7 +36,10 @@ internal object TabMigrator {
     data class OpenResult(
         val requested: Int,
         val opened: Int,
-        val warning: String? = null
+        val warning: String? = null,
+        val openedTabs: List<OpenTab> = emptyList(),
+        /** Unix millis immediately before the target was launched, 0 if unknown. */
+        val openedAtMillis: Long = 0
     )
 
 
@@ -158,6 +166,7 @@ internal object TabMigrator {
         }
         commands.add("pidof ${BrowserPaths.q(pkg)} >/dev/null 2>&1 && echo RUNNING || echo STOPPED")
 
+        val openedAt = System.currentTimeMillis()
         val result = RootHelper.execMultiple(commands)
         val running = result.stdout.lineSequence().any { it.trim() == "RUNNING" }
         val warning = when {
@@ -167,10 +176,13 @@ internal object TabMigrator {
                 "Skipped ${tabs.size - selected.size} non-HTTP(S) or duplicate tab(s)."
             else -> null
         }
+        val opened = result.success && running
         return OpenResult(
             requested = selected.size,
-            opened = if (result.success && running) selected.size else 0,
-            warning = warning
+            opened = if (opened) selected.size else 0,
+            warning = warning,
+            openedTabs = if (opened) selected else emptyList(),
+            openedAtMillis = if (opened) openedAt else 0
         )
     }
 
@@ -199,7 +211,8 @@ internal object TabMigrator {
         var windowId: Long = 0L,
         var position: Int = 0,
         var currentIndex: Int = -1,
-        var deleted: Boolean = false
+        var deleted: Boolean = false,
+        var lastActiveMillis: Long = 0L
     ) {
         data class Entry(val index: Int, val url: String, val title: String)
         val entries = mutableListOf<Entry>()
@@ -287,6 +300,22 @@ internal object TabMigrator {
                         val windowId = p.u32() ?: continue
                         closedWindows.add(windowId)
                     }
+                    21 -> { // kCommandLastActiveTime
+                        // Chromium serializes a struct {int32 tab_id; int64
+                        // windows_epoch_micros;}. Pickle may or may not insert
+                        // padding between the fields depending on the build.
+                        val tabId = p.u32() ?: continue
+                        val windowsMicros = when (p.remaining) {
+                            8 -> p.u64()
+                            12 -> { p.u32(); p.u64() }
+                            else -> null
+                        } ?: continue
+                        val unixMillis =
+                            (windowsMicros - WINDOWS_EPOCH_OFFSET_MICROS) / 1000L
+                        if (unixMillis > 0) {
+                            tab(tabs, tabId).lastActiveMillis = unixMillis
+                        }
+                    }
                 }
             }
 
@@ -305,7 +334,8 @@ internal object TabMigrator {
                         url = chosen.url,
                         title = chosen.title,
                         windowIndex = tab.windowId.toInt(),
-                        tabIndex = tab.position
+                        tabIndex = tab.position,
+                        lastAccessMillis = tab.lastActiveMillis
                     )
                 )
             }
@@ -366,7 +396,8 @@ internal object TabMigrator {
                             url = url,
                             title = entry.optString("title", ""),
                             windowIndex = wi,
-                            tabIndex = ti
+                            tabIndex = ti,
+                            lastAccessMillis = tab.optLong("lastAccessed", 0L)
                         )
                     )
                 }
@@ -437,7 +468,8 @@ internal object TabMigrator {
                     title = title,
                     windowIndex = if (selectedId.isNotEmpty() && id == selectedId) 0
                         else if (selectedIndex >= 0 && i == selectedIndex) 0 else 1,
-                    tabIndex = i
+                    tabIndex = i,
+                    lastAccessMillis = session.optLong("lastAccess", 0L)
                 )
             )
         }
@@ -529,13 +561,26 @@ internal object TabMigrator {
             if (cols.isEmpty()) return ReadResult(emptyList(), "tabs.sqlite has no tabs table.")
             if ("url" in cols) {
                 val titleExpr = if ("title" in cols) "title" else "''"
+                val accessExpr = when {
+                    "last_access" in cols -> "last_access"
+                    "lastAccessed" in cols -> "lastAccessed"
+                    else -> "0"
+                }
                 val result = mutableListOf<OpenTab>()
-                db.rawQuery("SELECT url,$titleExpr FROM tabs", null).use { c ->
+                db.rawQuery("SELECT url,$titleExpr,$accessExpr FROM tabs", null).use { c ->
                     var i = 0
                     while (c.moveToNext()) {
                         val url = c.getString(0) ?: continue
                         if (!isImportableUrl(url)) continue
-                        result.add(OpenTab(url, c.getString(1) ?: "", 0, i++))
+                        result.add(
+                            OpenTab(
+                                url = url,
+                                title = c.getString(1) ?: "",
+                                windowIndex = 0,
+                                tabIndex = i++,
+                                lastAccessMillis = c.getLong(2)
+                            )
+                        )
                     }
                 }
                 return ReadResult(
@@ -593,6 +638,15 @@ internal object TabMigrator {
         fun u32(): Long? {
             var value = 0L
             for (i in 0 until 4) {
+                val b = u8() ?: return null
+                value = value or (b.toLong() shl (8 * i))
+            }
+            return value
+        }
+
+        fun u64(): Long? {
+            var value = 0L
+            for (i in 0 until 8) {
                 val b = u8() ?: return null
                 value = value or (b.toLong() shl (8 * i))
             }

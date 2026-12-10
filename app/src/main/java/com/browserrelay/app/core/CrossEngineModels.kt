@@ -35,6 +35,16 @@ internal data class ChromiumData(
 )
 
 /**
+ * A restored tab and the timestamp it should keep in the target history.
+ * [lastAccessMillis] is Unix milliseconds; 0 means the source did not record
+ * a usable time.
+ */
+internal data class TabVisit(
+    val url: String,
+    val lastAccessMillis: Long
+)
+
+/**
  * A cookie read from either engine. Expiry is Unix seconds (0 = session
  * cookie). SameSite uses the Gecko encoding internally: 0 = none/unset,
  * 1 = lax, 2 = strict.

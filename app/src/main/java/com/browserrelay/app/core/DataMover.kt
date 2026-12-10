@@ -195,10 +195,10 @@ class DataMover(private val context: Context) {
                         patchFailures.addAll(verifyChromiumExtensions(sourcePkg, targetPkg))
                     }
                 } else if (engine == BrowserType.GECKO) {
-                    kotlinPatchGecko(sourcePkg, targetPkg).forEach {
-                        if (!it.success) patchFailures.add(it.message)
-                    }
                     if (options.includeExtensions) {
+                        kotlinPatchGecko(sourcePkg, targetPkg).forEach {
+                            if (!it.success) patchFailures.add(it.message)
+                        }
                         patchFailures.addAll(verifyGeckoExtensions(sourcePkg, targetPkg))
                     }
                     if (options.copyFirefoxAccount) {
@@ -301,8 +301,8 @@ class DataMover(private val context: Context) {
             // Secure Preferences is created lazily by Chromium. Its absence is
             // normal and must not turn a successful migration into a warning.
             if (BrowserPaths.exists(dst.securePreferences)) {
-                val result = jsonPatcher.neutralizeSecurePreferences(
-                    dst.securePreferences, srcPkg, dstPkg
+                val result = jsonPatcher.mergeChromiumSecurePreferences(
+                    dst.securePreferences
                 )
                 if (!result.success) results.add(result)
             }
@@ -487,23 +487,33 @@ class DataMover(private val context: Context) {
         val dstProfile = dst?.profileDir
         val srcProfile = src?.profileDir
         if (dstProfile != null && srcProfile != null) {
-            val srcExtRoot = geckoExtensionRoot(src) ?: srcProfile
-            val dstExtRoot = geckoExtensionRoot(dst) ?: dstProfile
-            val srcExtensions = "$srcExtRoot/extensions.json"
-            val dstExtensions = "$dstExtRoot/extensions.json"
-            if (BrowserPaths.exists(srcExtensions) && BrowserPaths.exists(dstExtensions)) {
+            val srcName = srcProfile.substringAfterLast('/')
+            val dstName = dstProfile.substringAfterLast('/')
+            // The script writes the source manifest into both possible
+            // extension roots. Patch every copy so a files/-root manifest
+            // cannot keep source paths after the profile copy was fixed.
+            val dstManifests = listOfNotNull(dstProfile, dst.filesDir)
+                .map { "$it/extensions.json" }
+                .filter { BrowserPaths.exists(it) }
+                .distinct()
+            for (dstExtensions in dstManifests) {
                 val result = jsonPatcher.patchGeckoExtensionsJson(
                     dstExtensions,
                     srcPkg,
                     dstPkg,
-                    srcExtRoot.substringAfterLast('/'),
-                    dstExtRoot.substringAfterLast('/')
+                    srcName,
+                    dstName
                 )
                 if (!result.success) results.add(result)
             }
-            val srcPrefs = "$srcExtRoot/prefs.js"
-            val dstPrefs = "$dstExtRoot/prefs.js"
-            if (BrowserPaths.exists(srcPrefs) && BrowserPaths.exists(dstPrefs)) {
+
+            // prefs.js normally lives in the profile even when the XPI
+            // packages were found under files/.
+            val srcPrefs = listOf(
+                "$srcProfile/prefs.js", "${src.filesDir}/prefs.js"
+            ).firstOrNull { BrowserPaths.exists(it) }
+            val dstPrefs = "$dstProfile/prefs.js"
+            if (srcPrefs != null && BrowserPaths.exists(dstPrefs)) {
                 val result = jsonPatcher.syncGeckoUuids(srcPrefs, dstPrefs)
                 if (!result.success) results.add(result)
             }
@@ -511,19 +521,6 @@ class DataMover(private val context: Context) {
             results.add(JsonPatcher.PatchResult(false, "Could not locate Gecko profile for $srcPkg/$dstPkg"))
         }
         return results
-    }
-
-    /**
-     * A few Fenix forks keep extensions.json/extensions under files/ instead
-     * of the active profile. Pick whichever root actually holds them so the
-     * post-copy JSON and UUID repair does not silently no-op.
-     */
-    private suspend fun geckoExtensionRoot(profile: GeckoProfile): String? {
-        val roots = listOfNotNull(profile.profileDir, profile.filesDir).distinct()
-        return roots.firstOrNull { root ->
-            BrowserPaths.exists("$root/extensions.json") ||
-                BrowserPaths.exists("$root/extensions")
-        }
     }
 
     private suspend fun findChromiumBase(pkg: String): String {

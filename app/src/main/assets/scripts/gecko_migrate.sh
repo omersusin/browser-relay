@@ -807,12 +807,36 @@ main() {
     local src_ext_root="$src_profile"
     local dst_ext_root="$dst_profile"
     local mirror_files=0
-    if [ ! -d "${src_profile}/extensions" ] && [ ! -f "${src_profile}/extensions.json" ] && \
+    # Pick the root that actually contains XPI packages. Some forks keep an
+    # empty extensions.json in the profile while the real add-ons (and their
+    # manifest) live under files/. Preferring the profile there silently
+    # migrated zero extensions.
+    local profile_xpi=0 files_xpi=0
+    if [ -d "${src_profile}/extensions" ]; then
+        profile_xpi=$(find "${src_profile}/extensions" -maxdepth 1 -type f -name '*.xpi' 2>/dev/null | wc -l)
+    fi
+    if [ -d "${src_files}/extensions" ]; then
+        files_xpi=$(find "${src_files}/extensions" -maxdepth 1 -type f -name '*.xpi' 2>/dev/null | wc -l)
+    fi
+    if [ "$files_xpi" -gt 0 ] && [ "$profile_xpi" -eq 0 ]; then
+        src_ext_root="$src_files"
+        mirror_files=1
+        log_info "Extensions found under files/; installing into the target profile and files/"
+    elif [ ! -d "${src_profile}/extensions" ] && [ ! -f "${src_profile}/extensions.json" ] && \
        { [ -d "${src_files}/extensions" ] || [ -f "${src_files}/extensions.json" ]; }; then
         src_ext_root="$src_files"
         mirror_files=1
         log_info "Extensions found under files/; installing into the target profile and files/"
     fi
+
+    # Keep the pre-migration target manifest. Kotlin merges target-only
+    # entries (including Firefox's built-in components) back after the copy
+    # instead of letting the source manifest erase them.
+    for ej in "${dst_profile}/extensions.json" "${dst_files}/extensions.json"; do
+        if [ -f "$ej" ]; then
+            cp -f "$ej" "${ej}.trestle-target" 2>/dev/null || true
+        fi
+    done
 
     safe_cp "${src_ext_root}/extensions" "${dst_profile}/extensions" "extensions/"
     safe_cp "${src_ext_root}/extensions.json" "${dst_profile}/extensions.json" "extensions.json"
@@ -889,6 +913,13 @@ main() {
         fi
         log_ok "Extension scopes enabled"
     fi
+
+    # Firefox keeps a cached add-on startup list beside the manifest. If it
+    # survives the merge, the target can start with the old list and report
+    # migrated add-ons as missing. Removing it forces a clean XPI rescan.
+    rm -f "${dst_profile}/addonStartup.json.lz4" \
+        "${dst_files}/addonStartup.json.lz4" 2>/dev/null || true
+    log_ok "Add-on startup cache cleared"
 
     # Extension IndexedDB. Firefox stores extension storage under
     # storage/default on current builds and keeps long-lived data under

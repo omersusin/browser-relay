@@ -227,6 +227,9 @@ class CrossEngineMigrator(private val context: Context) {
                         sourceEngine = sourceEngine,
                         sourceChromium = sourceChromium,
                         sourceGecko = sourceGecko,
+                        targetEngine = targetEngine,
+                        targetChromium = targetChromium,
+                        targetGecko = targetGecko,
                         targetPkg = targetPkg,
                         onProgress = onProgress,
                         warnings = warnings
@@ -300,6 +303,9 @@ class CrossEngineMigrator(private val context: Context) {
         sourceEngine: BrowserType,
         sourceChromium: ChromiumProfile?,
         sourceGecko: GeckoProfile?,
+        targetEngine: BrowserType,
+        targetChromium: ChromiumProfile?,
+        targetGecko: GeckoProfile?,
         targetPkg: String,
         onProgress: suspend (MigrationResult.Progress) -> Unit,
         warnings: MutableList<String>
@@ -357,11 +363,134 @@ class CrossEngineMigrator(private val context: Context) {
                     "Tab groups, pinned state, and per-tab back/forward history are not preserved."
             )
             if (opened.warning != null) warnings.add(opened.warning)
+
+            val timedTabs = opened.openedTabs.filter { it.lastAccessMillis > 0 }
+            if (timedTabs.isNotEmpty()) {
+                emit(
+                    onProgress, 4, "Open tabs",
+                    "Restoring the original visit dates for ${timedTabs.size} tab(s)...", 97
+                )
+                val repaired = repairRestoredTabVisits(
+                    targetPkg = targetPkg,
+                    targetEngine = targetEngine,
+                    targetChromium = targetChromium,
+                    targetGecko = targetGecko,
+                    tabs = opened.openedTabs,
+                    openedAtMillis = opened.openedAtMillis,
+                    warnings = warnings
+                )
+                if (repaired > 0) {
+                    warnings.add(
+                        "Restored $repaired open-tab history visit(s) to their original " +
+                            "browsing dates instead of the migration time."
+                    )
+                } else {
+                    warnings.add(
+                        "Open tabs could not be re-dated; they appear in the target history " +
+                            "at migration time. Imported history still keeps its original dates."
+                    )
+                }
+            } else {
+                warnings.add(
+                    "The source browser did not record access times for its open tabs, " +
+                        "so they appear in the target history at migration time."
+                )
+            }
             return "Opened ${opened.opened} of ${read.tabs.size} source tab(s) in the target browser."
         }
 
         warnings.add(opened.warning ?: "The target browser did not accept any open-tab intents.")
         return null
+    }
+
+    /**
+     * VIEW intents insert a history visit at the moment the tab opens. Once
+     * the target has flushed its session, stop it, rewrite those new visits
+     * to the source tab timestamps, and start it again. This keeps the tab
+     * list and its original dates instead of showing every restored tab as
+     * "visited just now".
+     */
+    private suspend fun repairRestoredTabVisits(
+        targetPkg: String,
+        targetEngine: BrowserType,
+        targetChromium: ChromiumProfile?,
+        targetGecko: GeckoProfile?,
+        tabs: List<TabMigrator.OpenTab>,
+        openedAtMillis: Long,
+        warnings: MutableList<String>
+    ): Int {
+        val now = System.currentTimeMillis()
+        // Access times from the session file are Unix milliseconds. Reject
+        // obviously broken values instead of writing year-1601 or future
+        // history rows into the target.
+        val timed = tabs.filter {
+            it.lastAccessMillis in 946_684_800_000L..(now + 86_400_000L)
+        }
+        if (timed.isEmpty()) return 0
+        // Only visits created by the launch are candidates. Imported history
+        // was written before the target started, so a five-second margin
+        // keeps a tab's original visit out of the rewrite set.
+        val since = if (openedAtMillis > 0) openedAtMillis - 5_000L
+            else now - 10 * 60 * 1000L
+
+        // Let the target write its session on pause before force-stopping it.
+        RootHelper.exec(
+            "input keyevent 3 >/dev/null 2>&1 || true; " +
+                "am start -a android.intent.action.MAIN -c android.intent.category.HOME " +
+                ">/dev/null 2>&1 || true; sleep 2; " +
+                "am force-stop ${BrowserPaths.q(targetPkg)}; sleep 1"
+        )
+
+        val dbPath = when (targetEngine) {
+            BrowserType.CHROMIUM -> targetChromium?.history
+                ?: BrowserPaths.chromiumProfile(targetPkg)?.history
+            BrowserType.GECKO -> targetGecko?.placesDb
+                ?: BrowserPaths.geckoProfile(targetPkg)?.placesDb
+            else -> null
+        }
+        if (dbPath == null) {
+            warnings.add("Open-tab dates: target history database was not found.")
+            restartTarget(targetPkg)
+            return 0
+        }
+
+        val local = exportToCache(dbPath, "tab_visit_repair.db")
+        if (local == null) {
+            warnings.add("Open-tab dates: target history could not be copied for repair.")
+            restartTarget(targetPkg)
+            return 0
+        }
+        val visits = timed.map {
+            TabVisit(it.url, it.lastAccessMillis)
+        }
+        val repaired = try {
+            when (targetEngine) {
+                BrowserType.CHROMIUM ->
+                    CrossEngineConverter.repairChromiumTabVisits(local, visits, since)
+                BrowserType.GECKO ->
+                    CrossEngineConverter.repairGeckoTabVisits(local, visits, since)
+                else -> 0
+            }
+        } catch (e: Exception) {
+            warnings.add("Open-tab dates: repair failed (${e.message}).")
+            0
+        }
+
+        if (repaired > 0 && !writeToTarget(local, dbPath, targetPkg)) {
+            warnings.add("Open-tab dates: repaired history could not be written back.")
+        }
+
+        // Leave the target running, as it was before the repair.
+        restartTarget(targetPkg)
+        return repaired
+    }
+
+    private suspend fun restartTarget(pkg: String) {
+        RootHelper.exec(
+            "am start -a android.intent.action.MAIN " +
+                "-c android.intent.category.LAUNCHER -p ${BrowserPaths.q(pkg)} " +
+                ">/dev/null 2>&1 || true"
+        )
     }
 
     private suspend fun migrateExtensionInventory(
