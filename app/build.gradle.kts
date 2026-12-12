@@ -15,12 +15,28 @@ android {
         versionName = "2.6.0"
     }
 
+    // Release signing material never lives in the repository. CI generates an
+    // ephemeral keystore (or decodes a repository secret) and exports these
+    // variables for the build step. Without them assembleRelease still builds,
+    // producing an unsigned APK, instead of silently signing with a public
+    // password copied from the source tree.
+    val releaseStorePassword: String? =
+        providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
+            ?: providers.environmentVariable("RELEASE_STORE_PASSWORD").orNull
+    val releaseKeyAlias: String =
+        providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
+            ?: providers.environmentVariable("RELEASE_KEY_ALIAS").orNull
+            ?: "browsermover"
+    val releaseKeystore = file("keystore.jks")
+
     signingConfigs {
-        create("release") {
-            storeFile = file("keystore.jks")
-            storePassword = "browsermover123"
-            keyAlias = "browsermover"
-            keyPassword = "browsermover123"
+        if (releaseKeystore.exists() && !releaseStorePassword.isNullOrBlank()) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseStorePassword
+            }
         }
     }
 
@@ -37,7 +53,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

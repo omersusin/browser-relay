@@ -65,17 +65,28 @@ jobs:
         chmod +x gradlew
 
     - name: Prepare Keystore
+      env:
+        KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
       run: |
-        if [ ! -f app/keystore.jks ]; then
+        if [ -n "$KEYSTORE_B64" ]; then
+          printf '%s' "$KEYSTORE_B64" | base64 -d > app/keystore.jks
+          echo "RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_ALIAS=browsermover" >> "$GITHUB_ENV"
+        elif [ ! -f app/keystore.jks ]; then
+          # Ephemeral, per-run password. Never commit signing credentials.
+          PASSWORD=$(openssl rand -hex 24)
           keytool -genkeypair \
             -alias browsermover \
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
             -keystore app/keystore.jks \
-            -storepass browsermover123 \
-            -keypass browsermover123 \
+            -storepass "$PASSWORD" \
+            -keypass "$PASSWORD" \
             -dname "CN=BrowserDataMover, OU=Dev, O=Dev, L=Unknown, ST=Unknown, C=TR"
+          echo "RELEASE_STORE_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_ALIAS=browsermover" >> "$GITHUB_ENV"
         fi
 
     - name: Build APKs
