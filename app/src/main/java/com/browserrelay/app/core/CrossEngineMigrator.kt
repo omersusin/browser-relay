@@ -839,14 +839,19 @@ class CrossEngineMigrator(private val context: Context) {
     private suspend fun writeWorkText(content: String, target: String): String? {
         cacheRoot.mkdirs()
         val temp = File(cacheRoot, "report_${System.currentTimeMillis()}.txt")
+        val publicTemp = File(cacheRoot, "report_public_${System.currentTimeMillis()}.txt")
         return try {
             temp.writeText(content, Charsets.UTF_8)
+            publicTemp.writeText(Privacy.redact(content), Charsets.UTF_8)
             val result = RootHelper.execMultiple(listOf(
                 "mkdir -p ${BrowserPaths.q(WORK_DIR)}",
                 "cp -f ${BrowserPaths.q(temp.absolutePath)} ${BrowserPaths.q(target)}",
-                "chmod 644 ${BrowserPaths.q(target)}",
+                "chmod 600 ${BrowserPaths.q(target)}",
                 "mkdir -p ${BrowserPaths.q(PUBLIC_REPORT_DIR)} 2>/dev/null || true",
-                "cp -f ${BrowserPaths.q(target)} ${BrowserPaths.q(PUBLIC_REPORT_DIR)}/ " +
+                "cp -f ${BrowserPaths.q(publicTemp.absolutePath)} " +
+                    "${BrowserPaths.q(PUBLIC_REPORT_DIR)}/$(target.substringAfterLast('/')) " +
+                    "2>/dev/null || true",
+                "chmod 600 ${BrowserPaths.q("$PUBLIC_REPORT_DIR/${target.substringAfterLast('/')}")} " +
                     "2>/dev/null || true",
                 "command -v restorecon >/dev/null 2>&1 && " +
                     "restorecon -F ${BrowserPaths.q(target)} 2>/dev/null || true"
@@ -856,6 +861,7 @@ class CrossEngineMigrator(private val context: Context) {
             null
         } finally {
             temp.delete()
+            publicTemp.delete()
         }
     }
 
@@ -1305,17 +1311,24 @@ class CrossEngineMigrator(private val context: Context) {
     private suspend fun exportLogToPublic() {
         try {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val raw = try {
+                RootHelper.exec("cat ${BrowserPaths.q(LOG_FILE)} 2>/dev/null").stdout
+            } catch (_: Exception) { "" }
+            val redacted = Privacy.redact(raw)
+            val tmp = File(context.cacheDir, "cross_engine_log_${System.currentTimeMillis()}.txt")
+            tmp.writeText(redacted, Charsets.UTF_8)
             RootHelper.exec(
                 "mkdir -p ${BrowserPaths.q(PUBLIC_REPORT_DIR)} 2>/dev/null || true; " +
-                    "cp -f ${BrowserPaths.q(LOG_FILE)} " +
+                    "cp -f ${BrowserPaths.q(tmp.absolutePath)} " +
                     "${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-$stamp.log")} " +
                     "2>/dev/null || true; " +
-                    "cp -f ${BrowserPaths.q(LOG_FILE)} " +
+                    "cp -f ${BrowserPaths.q(tmp.absolutePath)} " +
                     "${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-latest.log")} " +
                     "2>/dev/null || true; " +
-                    "chmod 644 ${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-latest.log")} " +
+                    "chmod 600 ${BrowserPaths.q("$PUBLIC_REPORT_DIR/cross-engine-latest.log")} " +
                     "2>/dev/null || true"
             )
+            tmp.delete()
         } catch (_: Exception) {
         }
     }

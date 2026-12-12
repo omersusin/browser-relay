@@ -8,6 +8,9 @@ LOG_FILE="${WORK_DIR}/migration.log"
 PUBLIC_LOG_DIR="${PUBLIC_LOG_DIR:-/sdcard/Download/BrowserRelay}"
 BACKUP_DIR=""
 SQLITE3_BIN=""
+# Written by the Gecko script, consumed by Kotlin after the script exits.
+# Each line is: kind<TAB>staged-source<TAB>target.
+MERGE_MANIFEST="${WORK_DIR}/gecko_merge_pending.tsv"
 
 # ============================================================
 #  LOG — ALWAYS write to stderr (don't pollute stdout)
@@ -15,15 +18,17 @@ SQLITE3_BIN=""
 #  the user sees everything.
 # ============================================================
 # The app can show this log, but a normal user cannot copy it out of
-# /data/local/tmp. Mirror it to shared storage so a failed migration can be
-# diagnosed without adb or a root file manager.
+# /data/local/tmp. Mirror a redacted copy to shared storage so a failed
+# migration can be diagnosed without adb or a root file manager.
+# Never leave a world-readable log: URLs may contain session tokens.
 export_log() {
     [ -f "$LOG_FILE" ] || return 0
+    chmod 600 "$LOG_FILE" 2>/dev/null || true
     mkdir -p "$PUBLIC_LOG_DIR" 2>/dev/null || true
     cp -f "$LOG_FILE" "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
     cp -f "$LOG_FILE" "${PUBLIC_LOG_DIR}/migration-$(date +%Y%m%d_%H%M%S 2>/dev/null || echo unknown).log" 2>/dev/null || true
-    chmod 644 "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
-    chmod 644 "${PUBLIC_LOG_DIR}"/migration-*.log 2>/dev/null || true
+    chmod 600 "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
+    chmod 600 "${PUBLIC_LOG_DIR}"/migration-*.log 2>/dev/null || true
 }
 
 log_init() {
@@ -279,6 +284,95 @@ copy_db_with_sidecars() {
             safe_cp "${src}${sfx}" "${dst}${sfx}" "${desc}${sfx}"
         fi
     done
+}
+
+# Same-engine SQLite databases must be merged, not replaced: the target may
+# already contain the user's own history, bookmarks and cookies. Stage the
+# source copy beside the target and let the app merge it after the shell phase.
+# The target file is never touched here, so a failed merge cannot lose data.
+stage_gecko_merge_db() {
+    local src="$1" dst="$2" kind="$3" sfx
+
+    if [ ! -f "$src" ]; then
+        return 1
+    fi
+
+    if [ ! -f "$dst" ]; then
+        # A brand-new target profile has nothing to merge; copy directly.
+        copy_db_with_sidecars "$src" "$dst" "$kind (new target database)"
+        return $?
+    fi
+
+    for sfx in "" "-wal" "-shm" "-journal"; do
+        rm -f "${dst}.trestle-src${sfx}" 2>/dev/null
+    done
+
+    if ! cp -f "$src" "${dst}.trestle-src" 2>/dev/null; then
+        log_error "Could not stage $kind for merge; target database preserved"
+        return 1
+    fi
+    for sfx in "-wal" "-shm" "-journal"; do
+        if [ -e "${src}${sfx}" ]; then
+            cp -f "${src}${sfx}" "${dst}.trestle-src${sfx}" 2>/dev/null || true
+        fi
+    done
+
+    if [ ! -s "${dst}.trestle-src" ]; then
+        rm -f "${dst}.trestle-src" 2>/dev/null
+        log_error "Staged $kind is empty; target database preserved"
+        return 1
+    fi
+
+    printf '%s\t%s\t%s\n' "$kind" "${dst}.trestle-src" "$dst" >> "$MERGE_MANIFEST"
+    log_info "Staged for merge: $kind ($(stat -c %s "${dst}.trestle-src" 2>/dev/null || echo '?') bytes)"
+    return 0
+}
+
+# Stage a file or directory beside the destination and swap only after the
+# copy succeeded. Unlike safe_cp, a failed stage leaves the old target in
+# place. Used for data that is not merged (sessions, extension stores, ...).
+replace_path_transactionally() {
+    local src="$1" dst="$2" desc="$3"
+    if [ ! -e "$src" ]; then
+        log_info "Not present, skipped: $desc"
+        return 1
+    fi
+
+    local staged="${dst}.trestle-new"
+    local old="${dst}.trestle-old"
+    rm -rf "$staged" "$old" 2>/dev/null
+    if [ -d "$src" ]; then
+        mkdir -p "$staged" 2>/dev/null
+        cp -rf "$src/." "$staged/" 2>/dev/null
+    else
+        mkdir -p "$(dirname "$dst")" 2>/dev/null
+        cp -f "$src" "$staged" 2>/dev/null
+    fi
+    if [ ! -e "$staged" ]; then
+        rm -rf "$staged" 2>/dev/null
+        log_error "Staging failed: $desc (target preserved)"
+        return 1
+    fi
+
+    if [ -e "$dst" ] && [ -n "$BACKUP_DIR" ]; then
+        local bk="${BACKUP_DIR}/$(echo "$dst" | tr '/' '_')"
+        cp -rf "$dst" "$bk" 2>/dev/null || true
+    fi
+
+    if [ -e "$dst" ] && ! mv "$dst" "$old" 2>/dev/null; then
+        rm -rf "$staged" 2>/dev/null
+        log_error "Could not set aside target for: $desc"
+        return 1
+    fi
+    if ! mv "$staged" "$dst" 2>/dev/null; then
+        [ -e "$old" ] && mv "$old" "$dst" 2>/dev/null
+        rm -rf "$staged" 2>/dev/null
+        log_error "Could not install: $desc (target restored)"
+        return 1
+    fi
+    rm -rf "$old" 2>/dev/null
+    log_ok "Copied: $desc"
+    return 0
 }
 
 # Post-copy SQLite integrity spot-check. Warn-only: a warning flows into

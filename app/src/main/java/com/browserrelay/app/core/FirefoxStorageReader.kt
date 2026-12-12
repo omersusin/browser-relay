@@ -5,8 +5,8 @@ import org.iq80.snappy.Snappy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Reads Firefox's `storage.local` data without Firefox.
@@ -51,6 +51,15 @@ internal object FirefoxStorageReader {
         val source: String,
         val warning: String? = null
     )
+
+    /**
+     * Firefox stores a stable random UUID per add-on and names the IndexedDB
+     * directory `moz-extension+++<uuid>`. The UUID is not the add-on ID, so it
+     * must be resolved through `extensions.webextensions.uuids` in prefs.js.
+     * Older builds embedded the escaped add-on ID in the directory name
+     * (`moz-extension+++...^addonId=<id>`); keep that as a fallback.
+     */
+    private val uuidCache = ConcurrentHashMap<String, Map<String, String>>()
 
     /**
      * Read storage for [extensionId]. [cacheDir] must be writable by this app;
@@ -104,24 +113,109 @@ internal object FirefoxStorageReader {
     }
 
     private suspend fun findIdbDir(root: String, extensionId: String): String? {
-        val dirs = RootHelper.exec(
-            "for base in ${BrowserPaths.q("$root/storage/default")} " +
-                "${BrowserPaths.q("$root/storage/permanent")}; do " +
-                "find \"\$base\" -mindepth 1 -maxdepth 1 -type d " +
-                "-name 'moz-extension+++*' 2>/dev/null; done"
-        ).outputLines.filter { it.startsWith("/") }
+        val uuid = extensionUuid(root, extensionId)
+        val bases = listOf("default", "permanent", "temporary")
+            .map { "$root/storage/$it" }
 
-        for (dir in dirs) {
+        // Current Firefox: storage/<base>/moz-extension+++<uuid>. The UUID is
+        // stable per add-on but unrelated to the add-on ID (for example
+        // uBlock0@raymondhill.net -> d8d20b79-...). Resolve it through prefs.js.
+        if (!uuid.isNullOrBlank()) {
+            for (base in bases) {
+                val direct = "$base/moz-extension+++$uuid"
+                if (BrowserPaths.exists("$direct/idb")) return "$direct/idb"
+            }
+            // Some builds append ^userContextId=<n> or another origin suffix.
+            val dirs = listStorageDirs(bases)
+            for (dir in dirs) {
+                val name = dir.substringAfterLast('/')
+                if (name.startsWith("moz-extension+++$uuid")) return "$dir/idb"
+            }
+        }
+
+        // Legacy layout: moz-extension+++...^addonId=<url-encoded add-on id>.
+        for (dir in listStorageDirs(bases)) {
             val encoded = dir.substringAfter("^addonId=", "")
             if (encoded.isEmpty()) continue
             val decoded = try {
-                URLDecoder.decode(encoded, "UTF-8")
+                java.net.URLDecoder.decode(encoded, "UTF-8")
             } catch (_: Exception) {
                 encoded
             }
             if (decoded == extensionId) return "$dir/idb"
         }
         return null
+    }
+
+    private suspend fun listStorageDirs(bases: List<String>): List<String> {
+        val command = bases.joinToString(" ") { base ->
+            "find ${BrowserPaths.q(base)} -mindepth 1 -maxdepth 1 -type d " +
+                "-name 'moz-extension+++*' 2>/dev/null;"
+        }
+        return RootHelper.exec(command).outputLines.filter { it.startsWith("/") }
+    }
+
+    private suspend fun extensionUuid(root: String, extensionId: String): String? {
+        val prefs = "$root/prefs.js"
+        val map = uuidCache.getOrPut(prefs) {
+            val text = RootHelper.exec("cat ${BrowserPaths.q(prefs)} 2>/dev/null")
+            if (!text.success || text.stdout.isBlank()) emptyMap()
+            else parseExtensionUuidMap(text.stdout)
+        }
+        return map[extensionId]
+    }
+
+    /**
+     * Extract `extensions.webextensions.uuids` from a prefs.js body.
+     *
+     * The pref value is a JSON object encoded as a JavaScript string, so the
+     * quotes are backslash-escaped. Keep this parser free of Android APIs so it
+     * can be covered by a plain JVM unit test.
+     */
+    internal fun parseExtensionUuidMap(prefsJs: String): Map<String, String> {
+        val marker = "extensions.webextensions.uuids"
+        val start = prefsJs.indexOf(marker)
+        if (start < 0) return emptyMap()
+
+        // Find the closing quote of the pref name, then the opening quote of
+        // the value. Skipping only the first quote would capture the comma
+        // between them and fail to parse.
+        val nameEnd = prefsJs.indexOf('"', start + marker.length)
+        if (nameEnd < 0) return emptyMap()
+        val valueQuote = prefsJs.indexOf('"', nameEnd + 1)
+        if (valueQuote < 0) return emptyMap()
+        val valueStart = valueQuote + 1
+        var i = valueStart
+        var escaped = false
+        while (i < prefsJs.length) {
+            val c = prefsJs[i]
+            if (escaped) {
+                escaped = false
+            } else if (c == '\\') {
+                escaped = true
+            } else if (c == '"') {
+                break
+            }
+            i++
+        }
+        if (i >= prefsJs.length) return emptyMap()
+
+        val encoded = prefsJs.substring(valueStart, i)
+        val json = encoded
+            .replace("\\\\", "\u0000")
+            .replace("\\\"", "\"")
+            .replace("\u0000", "\\")
+        return try {
+            val obj = JSONObject(json)
+            val out = LinkedHashMap<String, String>()
+            for (key in obj.keys()) {
+                val value = obj.optString(key, "")
+                if (value.isNotBlank()) out[key] = value
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
     }
 
     private suspend fun readIdb(idbDir: String, cacheDir: File): Storage? {

@@ -554,6 +554,8 @@ prepare_clint_target() {
 # ============================================================
 main() {
     log_init
+    : > "$MERGE_MANIFEST" 2>/dev/null || true
+    chmod 600 "$MERGE_MANIFEST" 2>/dev/null || true
     # Keep decrypted account material from lingering if the script is
     # interrupted between the bridge and the target copy.
     trap 'export_log; cleanup_fxa_temp' EXIT
@@ -685,12 +687,15 @@ main() {
     log_info "PHASE 2: FILES-LEVEL DATA"
 
     # --- places.sqlite (History + Bookmarks) ---
+    # Merge instead of replace: the target's own history and bookmarks must
+    # survive a migration. The source copy is staged next to the target and
+    # merged by the app once the shell phase has finished.
     local src_places dst_places
     src_places=$(gecko_src_path "places.sqlite" 2>/dev/null || true)
     if [ -n "$src_places" ]; then
         dst_places=$(gecko_dst_path "places.sqlite")
         log_info "places.sqlite: $src_places -> $dst_places"
-        copy_db_with_sidecars "$src_places" "$dst_places" "places.sqlite"
+        stage_gecko_merge_db "$src_places" "$dst_places" "places"
     fi
 
     # --- logins.json + key4.db (Passwords) ---
@@ -730,36 +735,70 @@ main() {
         *iceraven*|*Iceraven*|*fennec*|*Fennec*|*tor*|*Tor*) session_skip=1 ;;
     esac
 
-    # Remove the target's stale session before installing the source session.
-    rm -f "${dst_profile}/sessionstore.jsonlz4" 2>/dev/null
-    rm -rf "${dst_profile}/sessionstore-backups" 2>/dev/null
-
+    # Install the source session only after it has been validated on the
+    # source side. The previous flow deleted the target first and then checked
+    # whether the source file existed, so a source without tabs (or a failed
+    # copy) destroyed the target's open tabs with no way back.
     if [ "$session_skip" -eq 1 ]; then
-        log_warn "Open-tab session JSON skipped for legacy Gecko target"
+        log_warn "Open-tab session JSON skipped for legacy Gecko target; target tabs preserved"
     else
         local src_session="${src_files}/mozilla_components_session_storage_gecko.json"
         [ -f "$src_session" ] || src_session="${src_profile}/mozilla_components_session_storage_gecko.json"
         local dst_session="${dst_files}/mozilla_components_session_storage_gecko.json"
-        rm -f "${dst_session}" "${dst_session}.bak" 2>/dev/null
-        if [ -f "$src_session" ]; then
-            safe_cp "$src_session" "$dst_session" "open-tab session storage"
-            if [ -f "$dst_session" ]; then
-                sed -i "s|${src_dd}|${dst_dd}|g; s|${src_profile}|${dst_profile}|g" \
-                    "$dst_session" 2>/dev/null || true
-                if grep -q "sessionStateTuples" "$dst_session" 2>/dev/null; then
-                    log_ok "Open-tab session installed and validated"
-                else
-                    log_warn "Open-tab session file has no sessionStateTuples; target may start with no tabs"
+        local session_backup="${BACKUP_DIR}/target_session"
+        local installed=0
+
+        if [ -f "$src_session" ] && [ -s "$src_session" ]; then
+            if grep -q "sessionStateTuples" "$src_session" 2>/dev/null; then
+                mkdir -p "$session_backup" 2>/dev/null
+                [ -f "$dst_session" ] && \
+                    cp -f "$dst_session" "${session_backup}/mozilla_components_session_storage_gecko.json" 2>/dev/null || true
+                [ -f "${dst_session}.bak" ] && \
+                    cp -f "${dst_session}.bak" "${session_backup}/mozilla_components_session_storage_gecko.json.bak" 2>/dev/null || true
+
+                local staged="${dst_session}.trestle-new"
+                rm -f "$staged" 2>/dev/null
+                if cp -f "$src_session" "$staged" 2>/dev/null; then
+                    sed -i "s|${src_dd}|${dst_dd}|g; s|${src_profile}|${dst_profile}|g" \
+                        "$staged" 2>/dev/null || true
                 fi
+                if [ -f "$staged" ] && grep -q "sessionStateTuples" "$staged" 2>/dev/null; then
+                    if mv -f "$staged" "$dst_session" 2>/dev/null; then
+                        installed=1
+                        log_ok "Open-tab session installed and validated"
+                    fi
+                fi
+                rm -f "$staged" 2>/dev/null
+                if [ "$installed" -ne 1 ]; then
+                    log_warn "Open-tab session could not be staged; target tabs preserved"
+                fi
+            else
+                log_warn "Source open-tab session has no sessionStateTuples; target tabs preserved"
             fi
         else
-            log_info "Open-tab session storage not present in source"
+            log_info "Open-tab session storage not present in source; target tabs preserved"
         fi
 
-        # Fallback for builds that still use a jsonlz4 sessionstore.
-        if [ -f "${src_profile}/sessionstore.jsonlz4" ]; then
-            safe_cp "${src_profile}/sessionstore.jsonlz4" \
-                "${dst_profile}/sessionstore.jsonlz4" "sessionstore.jsonlz4"
+        # Fallback for builds that still use a jsonlz4 sessionstore. Same rule:
+        # never delete the target before the replacement is staged and valid.
+        local src_store="${src_profile}/sessionstore.jsonlz4"
+        local dst_store="${dst_profile}/sessionstore.jsonlz4"
+        if [ "$installed" -eq 0 ] && [ -f "$src_store" ] && [ -s "$src_store" ]; then
+            mkdir -p "$session_backup" 2>/dev/null
+            [ -f "$dst_store" ] && \
+                cp -f "$dst_store" "${session_backup}/sessionstore.jsonlz4" 2>/dev/null || true
+            local staged_store="${dst_store}.trestle-new"
+            rm -f "$staged_store" 2>/dev/null
+            if cp -f "$src_store" "$staged_store" 2>/dev/null && \
+               [ "$(stat -c %s "$staged_store" 2>/dev/null || echo 0)" -gt 0 ]; then
+                if mv -f "$staged_store" "$dst_store" 2>/dev/null; then
+                    installed=1
+                    rm -rf "${dst_profile}/sessionstore-backups" 2>/dev/null
+                    log_ok "sessionstore.jsonlz4 installed and validated"
+                fi
+            fi
+            rm -f "$staged_store" 2>/dev/null
+            [ "$installed" -eq 1 ] || log_warn "sessionstore.jsonlz4 could not be staged; target tabs preserved"
         fi
     fi
     else
@@ -781,10 +820,11 @@ main() {
     # ==== PHASE 3: Profile-Level Data ====
     log_info "PHASE 3: PROFILE-LEVEL DATA"
 
+    # Database-like files that cannot be merged safely yet are still replaced;
+    # the pre-migration backup keeps the old copy. places/cookies/formhistory
+    # use the merge path below so the target's own data survives.
     for f in \
         favicons.sqlite \
-        formhistory.sqlite \
-        cookies.sqlite \
         cert9.db permissions.sqlite content-prefs.sqlite \
         webappsstore.sqlite \
     ; do
@@ -792,6 +832,18 @@ main() {
         if [ -n "$src_file" ]; then
             dst_file=$(gecko_dst_path "$f")
             copy_db_with_sidecars "$src_file" "$dst_file" "$f"
+        fi
+    done
+
+    # --- cookies.sqlite + formhistory.sqlite (merged) ---
+    for f in cookies.sqlite formhistory.sqlite; do
+        src_file=$(gecko_src_path "$f" 2>/dev/null || true)
+        if [ -n "$src_file" ]; then
+            dst_file=$(gecko_dst_path "$f")
+            case "$f" in
+                cookies.sqlite) stage_gecko_merge_db "$src_file" "$dst_file" "cookies" ;;
+                formhistory.sqlite) stage_gecko_merge_db "$src_file" "$dst_file" "formhistory" ;;
+            esac
         fi
     done
 

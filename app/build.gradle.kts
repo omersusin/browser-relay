@@ -84,4 +84,7 @@ dependencies {
     implementation("org.iq80.leveldb:leveldb:0.9")
     implementation("org.iq80.snappy:snappy:0.4")
     testImplementation("junit:junit:4.13.2")
+    // Android's android.jar only stubs org.json in local unit tests; the real
+    // implementation is needed for the prefs.js parser test.
+    testImplementation("org.json:json:20240303")
 }

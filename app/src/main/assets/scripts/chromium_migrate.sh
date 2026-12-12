@@ -74,14 +74,33 @@ find_chromium_profile() {
     G_PROFILE=""
     if [ -z "$base" ]; then return 1; fi
 
-    # Pick the profile that contains the most real data. Chrome can have
-    # Default, Profile 1, Profile 2, ... and "Default" is not always the one
-    # the user actually uses.
+    # Chromium records the profile the user last selected in Local State.
+    # Prefer it over file-size scoring: a large stale profile must not win over
+    # the profile that is actually in use.
+    if [ -f "${base}/Local State" ]; then
+        local active
+        active=$(grep -o '"last_used"[[:space:]]*:[[:space:]]*"[^"]*"' \
+            "${base}/Local State" 2>/dev/null | head -1 | \
+            sed 's/.*"last_used"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+        case "$active" in
+            ""|*/*|..|.) active="" ;;
+        esac
+        if [ -n "$active" ] && [ -d "${base}/${active}" ]; then
+            G_PROFILE="${base}/${active}"
+            log_ok "Chromium profile (active, Local State last_used): $G_PROFILE"
+            return 0
+        fi
+        [ -n "$active" ] && log_warn "Local State last_used points to a missing profile: $active"
+    fi
+
+    # Fallback: pick the profile that contains the most real data. Chrome can
+    # have Default, Profile 1, Profile 2, ... and "Default" is not always the
+    # one the user actually uses.
     local best="" best_score=-1 d f score
     for d in "$base"/Default "$base"/Profile*; do
         [ -d "$d" ] || continue
         score=0
-        for f in History Bookmarks Preferences "Login Data" "Web Data"; do
+        for f in History Bookmarks Preferences "Web Data"; do
             if [ -f "$d/$f" ]; then
                 score=$((score + $(stat -c '%s' "$d/$f" 2>/dev/null || echo 0)))
             fi
@@ -98,7 +117,7 @@ find_chromium_profile() {
 
     if [ -n "$best" ]; then
         G_PROFILE="$best"
-        log_ok "Chromium profile: $G_PROFILE"
+        log_warn "Chromium profile (fallback, largest data): $G_PROFILE"
         return 0
     fi
 
@@ -156,21 +175,13 @@ ensure_chromium_profile() {
         attempt=$((attempt + 1))
     done
 
-    # The browser may be blocked from starting in the background (Android 10+).
-    # A conventional empty profile is enough: the migration fills it and the
-    # browser initialises the rest on its next launch.
-    local dd
-    dd=$(find_data_dir "$pkg")
-    if [ -n "$dd" ]; then
-        local base="${dd}/$(guess_chromium_base "$pkg")"
-        mkdir -p "${base}/Default" 2>/dev/null
-        G_BASE="$base"
-        G_PROFILE="${base}/Default"
-        log_warn "Browser did not create a profile; using empty profile: $G_PROFILE"
-        return 0
-    fi
-
-    log_error "Chromium base still not found: $pkg"
+    # Do not invent an empty profile. Chromium will create its real profile on
+    # first launch; writing into a synthetic directory makes the migration look
+    # successful while the browser never reads the data. This was the same
+    # failure mode as Gecko's old migrator.* profiles.
+    log_error "TARGET PROFILE NOT INITIALIZED: $pkg"
+    log_error "Open $pkg once and finish its first-run/setup screen, then run this migration again."
+    log_error "Trestle stopped before copying data into an unused profile."
     G_PROFILE=""
     return 1
 }
@@ -244,17 +255,23 @@ main() {
     # ---- PHASE 1 ----
     log_info "PHASE 1: DATABASE MIGRATION"
 
-    # Keep the target's original preference files so the post-copy merge can
-    # put back target-only extension registrations (the source files replace
-    # the whole JSON document).
-    for pf in Preferences "Secure Preferences"; do
-        if [ -f "${dst_profile}/${pf}" ]; then
-            cp -f "${dst_profile}/${pf}" "${dst_profile}/${pf}.trestle-target" 2>/dev/null || true
-        fi
-    done
+    # Keep the target's original preference file so the post-copy merge can
+    # put back target-only extension registrations (the source file replaces
+    # the whole JSON document). Secure Preferences is never copied from the
+    # source: its HMACs are bound to the source package/OS crypt key and a
+    # transplanted file makes Chromium drop protected settings.
+    if [ -f "${dst_profile}/Preferences" ]; then
+        cp -f "${dst_profile}/Preferences" "${dst_profile}/Preferences.trestle-target" 2>/dev/null || true
+    fi
 
     safe_cp "${src_profile}/Preferences" "${dst_profile}/Preferences" "Preferences"
-    safe_cp "${src_profile}/Secure Preferences" "${dst_profile}/Secure Preferences" "Secure Preferences"
+
+    if [ -f "${src_profile}/Secure Preferences" ]; then
+        log_warn "Secure Preferences not copied: its HMACs are bound to the source package. Target settings stay valid."
+    fi
+    if [ -f "${src_profile}/Login Data" ]; then
+        log_warn "Chromium passwords (Login Data) not copied: password_value is encrypted with Android Keystore and cannot be decrypted in another app. Use the browser's own export/import or Google Password Manager."
+    fi
 
     # Chrome moved cookies to Default/Network/Cookies years ago. A source
     # Chrome and a target fork can disagree about which layout is current, so
@@ -282,7 +299,7 @@ main() {
     safe_cp "${src_profile}/Bookmarks" "${dst_profile}/Bookmarks" "Bookmarks"
 
     for f in \
-        History "Login Data" "Web Data" \
+        History "Web Data" \
         Favicons "Top Sites" Shortcuts \
         "Network Action Predictor" \
     ; do
@@ -307,13 +324,21 @@ main() {
     # Current Session/Current Tabs (older forks). Copying these files is safe
     # only engine-to-engine; cross-engine tab transfer is handled in Kotlin by
     # reading the source session and opening its URLs in the target.
-    if [ -d "${src_profile}/Sessions" ]; then
-        rm -rf "${dst_profile}/Sessions" 2>/dev/null
-        safe_cp "${src_profile}/Sessions" "${dst_profile}/Sessions" "Sessions/"
+    #
+    # Stage every replacement and keep the target session until the source has
+    # been copied successfully. A missing/empty source session must never
+    # delete the target's open tabs.
+    if [ -d "${src_profile}/Sessions" ] && \
+       [ -n "$(find "${src_profile}/Sessions" -type f 2>/dev/null | head -1)" ]; then
+        replace_path_transactionally "${src_profile}/Sessions" \
+            "${dst_profile}/Sessions" "Sessions/" || true
+    else
+        log_info "Source Sessions/ is empty or missing; target sessions preserved"
     fi
     for sf in "Current Session" "Current Tabs" "Last Session" "Last Tabs"; do
-        if [ -f "${src_profile}/${sf}" ]; then
-            safe_cp "${src_profile}/${sf}" "${dst_profile}/${sf}" "$sf"
+        if [ -f "${src_profile}/${sf}" ] && [ -s "${src_profile}/${sf}" ]; then
+            replace_path_transactionally "${src_profile}/${sf}" \
+                "${dst_profile}/${sf}" "$sf" || true
         fi
     done
     else
