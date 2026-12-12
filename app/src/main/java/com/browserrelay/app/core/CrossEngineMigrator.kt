@@ -680,13 +680,16 @@ class CrossEngineMigrator(private val context: Context) {
             } catch (e: Exception) {
                 BridgeOutcome(
                     ext.name, "", ext.name, "", 0, null,
-                    "bridge error: ${e.message}"
+                    warning = "bridge error: ${e.message}"
                 )
             }
             if (outcome == null) {
                 warnings.add("${ext.name}: extension bridge timed out.")
                 outcomes.add(
-                    BridgeOutcome(ext.name, "", ext.name, "", 0, null, "timed out")
+                    BridgeOutcome(
+                        ext.name, "", ext.name, "", 0, null,
+                        warning = "timed out"
+                    )
                 )
             } else {
                 outcome.warning?.let {
@@ -746,7 +749,7 @@ class CrossEngineMigrator(private val context: Context) {
                 val searchUrl = ExtensionBridge.storeSearchUrl(ext.name)
                 return BridgeOutcome(
                     ext.name, "", ext.name, searchUrl, 0, null,
-                    "no exact Chrome Web Store match; a store search page will open"
+                    warning = "no exact Chrome Web Store match; a store search page will open"
                 )
             }
 
