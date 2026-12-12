@@ -21,12 +21,24 @@ MERGE_MANIFEST="${WORK_DIR}/gecko_merge_pending.tsv"
 # /data/local/tmp. Mirror a redacted copy to shared storage so a failed
 # migration can be diagnosed without adb or a root file manager.
 # Never leave a world-readable log: URLs may contain session tokens.
+redact_log() {
+    sed -E \
+        -e 's#https?://[^[:space:]"'"'"']+#[url]#g' \
+        -e 's/(sxsrf|sca_esv|token|access_token|refresh_token|id_token|auth|authorization|api_key|apikey|secret|password|passwd|session|sessionid|sid|sig|signature)=[^&[:space:]"'"'"']*/\1=[redacted]/g' \
+        "$1" 2>/dev/null
+}
+
 export_log() {
     [ -f "$LOG_FILE" ] || return 0
     chmod 600 "$LOG_FILE" 2>/dev/null || true
     mkdir -p "$PUBLIC_LOG_DIR" 2>/dev/null || true
-    cp -f "$LOG_FILE" "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
-    cp -f "$LOG_FILE" "${PUBLIC_LOG_DIR}/migration-$(date +%Y%m%d_%H%M%S 2>/dev/null || echo unknown).log" 2>/dev/null || true
+    local redacted="${WORK_DIR}/.migration_redacted.$$"
+    rm -f "$redacted" 2>/dev/null
+    if redact_log "$LOG_FILE" > "$redacted" 2>/dev/null; then
+        cp -f "$redacted" "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
+        cp -f "$redacted" "${PUBLIC_LOG_DIR}/migration-$(date +%Y%m%d_%H%M%S 2>/dev/null || echo unknown).log" 2>/dev/null || true
+    fi
+    rm -f "$redacted" 2>/dev/null
     chmod 600 "${PUBLIC_LOG_DIR}/migration-latest.log" 2>/dev/null || true
     chmod 600 "${PUBLIC_LOG_DIR}"/migration-*.log 2>/dev/null || true
 }

@@ -825,7 +825,7 @@ main() {
     # use the merge path below so the target's own data survives.
     for f in \
         favicons.sqlite \
-        cert9.db permissions.sqlite content-prefs.sqlite \
+        cert9.db content-prefs.sqlite \
         webappsstore.sqlite \
     ; do
         src_file=$(gecko_src_path "$f" 2>/dev/null || true)
@@ -835,14 +835,15 @@ main() {
         fi
     done
 
-    # --- cookies.sqlite + formhistory.sqlite (merged) ---
-    for f in cookies.sqlite formhistory.sqlite; do
+    # --- cookies.sqlite + formhistory.sqlite + permissions.sqlite (merged) ---
+    for f in cookies.sqlite formhistory.sqlite permissions.sqlite; do
         src_file=$(gecko_src_path "$f" 2>/dev/null || true)
         if [ -n "$src_file" ]; then
             dst_file=$(gecko_dst_path "$f")
             case "$f" in
                 cookies.sqlite) stage_gecko_merge_db "$src_file" "$dst_file" "cookies" ;;
                 formhistory.sqlite) stage_gecko_merge_db "$src_file" "$dst_file" "formhistory" ;;
+                permissions.sqlite) stage_gecko_merge_db "$src_file" "$dst_file" "permissions" ;;
             esac
         fi
     done

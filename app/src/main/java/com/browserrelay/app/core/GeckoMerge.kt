@@ -37,7 +37,7 @@ internal object GeckoMerge {
         val lastModified: Long
     )
 
-    private val KINDS = setOf("places", "cookies", "formhistory")
+    private val KINDS = setOf("places", "cookies", "formhistory", "permissions")
 
     private val PLACE_COLUMNS = listOf(
         "url", "title", "rev_host", "visit_count", "hidden", "typed",
@@ -67,6 +67,7 @@ internal object GeckoMerge {
             "places" -> mergePlaces(pending.source, pending.target)
             "cookies" -> mergeCookies(pending.source, pending.target)
             "formhistory" -> mergeFormHistory(pending.source, pending.target)
+            "permissions" -> mergePermissions(pending.source, pending.target)
             else -> Outcome(pending.kind, false, "Unknown merge kind: ${pending.kind}")
         }
     } catch (e: Exception) {
@@ -541,6 +542,100 @@ internal object GeckoMerge {
     }
 
     // ------------------------------------------------------------------
+    //  permissions.sqlite
+    // ------------------------------------------------------------------
+
+    private fun mergePermissions(sourcePath: String, targetPath: String): Outcome {
+        val src = openReadWrite(sourcePath)
+        try {
+            val dst = openReadWrite(targetPath)
+            try {
+                val permsSrc = columns(src, "moz_perms")
+                val permsDst = columns(dst, "moz_perms")
+                val table: String
+                val keyColumns: List<String>
+                val tableColsSrc: Set<String>
+                val tableColsDst: Set<String>
+                if ("origin" in permsSrc && "origin" in permsDst) {
+                    table = "moz_perms"
+                    keyColumns = listOf("origin", "type")
+                    tableColsSrc = permsSrc
+                    tableColsDst = permsDst
+                } else {
+                    val oldSrc = columns(src, "moz_hosts")
+                    val oldDst = columns(dst, "moz_hosts")
+                    if ("host" !in oldSrc || "host" !in oldDst ||
+                        "type" !in oldSrc || "type" !in oldDst
+                    ) {
+                        return Outcome(
+                            "permissions", true,
+                            "site permissions not merged (unsupported schema); target permissions preserved"
+                        )
+                    }
+                    table = "moz_hosts"
+                    keyColumns = listOf("host", "type", "appId", "isInBrowserElement")
+                    tableColsSrc = oldSrc
+                    tableColsDst = oldDst
+                }
+
+                val insertCols = PERMISSION_COLUMNS.filter {
+                    it in tableColsSrc && it in tableColsDst
+                }
+                var added = 0
+                dst.beginTransaction()
+                try {
+                    val cursor = src.rawQuery("SELECT * FROM $table", null)
+                    try {
+                        while (cursor.moveToNext()) {
+                            if (permissionExists(dst, table, cursor, keyColumns)) continue
+                            val values = ContentValues()
+                            for (column in insertCols) {
+                                putTyped(values, column, value(cursor, column))
+                            }
+                            val row = dst.insertWithOnConflict(
+                                table, null, values, SQLiteDatabase.CONFLICT_IGNORE
+                            )
+                            if (row > 0) added++
+                        }
+                    } finally {
+                        cursor.close()
+                    }
+                    dst.setTransactionSuccessful()
+                } finally {
+                    dst.endTransaction()
+                }
+                val total = count(dst, table, null)
+                return Outcome("permissions", true, "site permissions +$added (now $total)")
+            } finally {
+                dst.close()
+            }
+        } finally {
+            src.close()
+        }
+    }
+
+    private fun permissionExists(
+        db: SQLiteDatabase,
+        table: String,
+        cursor: Cursor,
+        keyColumns: List<String>
+    ): Boolean {
+        val present = keyColumns.filter { cursor.getColumnIndex(it) >= 0 }
+        if (present.isEmpty()) return false
+        val sql = StringBuilder("SELECT 1 FROM $table WHERE ")
+        val args = mutableListOf<String>()
+        present.forEachIndexed { index, column ->
+            if (index > 0) sql.append(" AND ")
+            sql.append("$column = ?")
+            args.add(cursor.getString(cursor.getColumnIndexOrThrow(column)) ?: "")
+        }
+        sql.append(" LIMIT 1")
+        db.rawQuery(sql.toString(), args.toTypedArray()).use {
+            return it.moveToFirst()
+        }
+    }
+
+    // ------------------------------------------------------------------
     //  Shared helpers
     // ------------------------------------------------------------------
 
@@ -549,6 +644,11 @@ internal object GeckoMerge {
         "lastAccessed", "creationTime", "isSecure", "isHttpOnly", "isSession",
         "baseDomain", "appId", "inBrowserElement", "sameSite", "rawSameSite",
         "schemeMap"
+    )
+
+    private val PERMISSION_COLUMNS = listOf(
+        "origin", "host", "type", "permission", "expireType", "expireTime",
+        "modificationTime", "appId", "isInBrowserElement"
     )
 
     private fun openReadWrite(path: String): SQLiteDatabase {
