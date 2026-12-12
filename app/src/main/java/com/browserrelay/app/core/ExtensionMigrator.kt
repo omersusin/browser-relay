@@ -214,19 +214,45 @@ internal object ExtensionMigrator {
         source: List<Extension>,
         target: List<Extension>
     ): Report {
+        val targetById = target.associateBy { it.id.lowercase(Locale.US) }
         val targetByName = target
             .filter { it.normalizedName.isNotBlank() }
             .groupBy { it.normalizedName }
-        val matched = source.mapNotNull { src ->
-            targetByName[src.normalizedName]?.firstOrNull()?.let { src to it }
+        // Match by the exact extension ID first (same-engine transfers), then
+        // by name. Version is only a tie-breaker for name matches: a target may
+        // have a newer version, and that still means "already installed".
+        val matches = source.associateWith { src ->
+            val byId = targetById[src.id.lowercase(Locale.US)]
+            if (byId != null) {
+                Match(byId, byId = true)
+            } else {
+                val candidates = targetByName[src.normalizedName].orEmpty()
+                val byName = candidates.firstOrNull { it.version == src.version }
+                    ?: candidates.firstOrNull()
+                byName?.let { Match(it, byId = false) }
+            }
         }
+        val matched = matches.mapNotNull { (src, hit) -> hit?.let { src to it.extension } }
         val warnings = mutableListOf<String>()
 
         val reportObject = JSONObject().apply {
             put("generated", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
             put("sourceEngine", sourceEngine.name)
             put("targetEngine", targetEngine.name)
-            put("source", JSONArray().apply { source.forEach { put(it.toJson(targetEngine)) } })
+            put("source", JSONArray().apply {
+                source.forEach { ext ->
+                    val hit = matches[ext]
+                    put(ext.toJson(targetEngine).apply {
+                        put("installedInTarget", hit != null)
+                        put("matchedBy", when {
+                            hit == null -> ""
+                            hit.byId -> "id"
+                            else -> "name"
+                        })
+                        hit?.let { put("targetId", it.extension.id) }
+                    })
+                }
+            })
             put("target", JSONArray().apply { target.forEach { put(it.toJson(null)) } })
             put("matchedByName", JSONArray().apply {
                 matched.forEach { (s, t) ->
@@ -242,7 +268,7 @@ internal object ExtensionMigrator {
                 "note",
                 "For Firefox -> Chromium, matching store extensions are resolved and storage.local " +
                     "is converted to Chromium LevelDB. A store install still needs one Add to Chrome tap. " +
-                    "Other directions list store links and source data paths."
+                    "Extensions already installed in the target are not sent to the store again."
             )
         }
 
@@ -256,8 +282,8 @@ internal object ExtensionMigrator {
         }
         if (matched.isNotEmpty()) {
             warnings.add(
-                "${matched.size} extension name(s) also exist in the target. Cross-engine settings " +
-                    "are only transplanted for Firefox -> Chromium when a store match is found."
+                "${matched.size} extension(s) are already installed in the target; their store " +
+                    "links are hidden and their settings are imported in place."
             )
         }
         if (targetEngine == BrowserType.CHROMIUM) {
@@ -272,10 +298,12 @@ internal object ExtensionMigrator {
             target = target,
             matched = matched,
             json = reportObject.toString(2),
-            html = buildHtml(sourceEngine, targetEngine, source, target, matched),
+            html = buildHtml(sourceEngine, targetEngine, source, target, matches),
             warnings = warnings
         )
     }
+
+    private data class Match(val extension: Extension, val byId: Boolean)
 
     private fun Extension.toJson(targetEngine: BrowserType?): JSONObject = JSONObject().apply {
         put("id", id)
@@ -293,17 +321,27 @@ internal object ExtensionMigrator {
         targetEngine: BrowserType,
         source: List<Extension>,
         target: List<Extension>,
-        matched: List<Pair<Extension, Extension>>
+        matches: Map<Extension, Match?>
     ): String {
         val rows = source.joinToString("\n") { ext ->
-            val match = matched.firstOrNull { it.first.id == ext.id }?.second
+            val match = matches[ext]
+            val state = when {
+                match == null -> "—"
+                match.byId -> "already installed (same ID, v${escape(match.extension.version)})"
+                else -> "already installed (name match, v${escape(match.extension.version)})"
+            }
+            val store = if (match != null) {
+                "<span class=\"ok\">installed — no store page</span>"
+            } else {
+                "<a href=\"${escape(storeSearchUrl(ext.name, targetEngine))}\">search target store</a>"
+            }
             """
             <tr>
               <td>${escape(ext.name)}</td>
               <td>${escape(ext.id)}</td>
               <td>${escape(ext.version)}</td>
-              <td>${if (match != null) "name match: ${escape(match.name)}" else "—"}</td>
-              <td><a href="${escape(storeSearchUrl(ext.name, targetEngine))}">search target store</a></td>
+              <td>$state</td>
+              <td>$store</td>
               <td>${ext.dataPaths.joinToString("<br>") { escape(it) }}</td>
             </tr>
             """.trimIndent()
@@ -316,14 +354,15 @@ internal object ExtensionMigrator {
 body{font:14px system-ui,sans-serif;background:#121212;color:#eee;padding:16px}
 h1{font-size:20px} a{color:#64b5f6} table{border-collapse:collapse;width:100%}
 th,td{border:1px solid #444;padding:8px;vertical-align:top;text-align:left}
-th{background:#222} code{color:#ffcc80}.warn{color:#ffb74d}
+th{background:#222} code{color:#ffcc80}.warn{color:#ffb74d}.ok{color:#81c784}
 </style></head><body>
 <h1>Extension migration report</h1>
 <p>${escape(sourceEngine.name)} → ${escape(targetEngine.name)}</p>
 <p class="warn">Firefox → Chromium: matching Chrome Web Store extensions are resolved, downloaded
 as CRX, and their storage.local values are converted to Chromium's LevelDB. The final
-<b>Add to Chrome</b> tap is required by the store. Other directions only list store links and data paths.</p>
-<p>Source: ${source.size} extension(s), target installed: ${target.size}, name matches: ${matched.size}.</p>
+<b>Add to Chrome</b> tap is required by the store. Extensions already installed in the target
+are skipped by the store bridge and only their settings are imported.</p>
+<p>Source: ${source.size} extension(s), target installed: ${target.size}, already in target: ${matches.values.count { it != null }}.</p>
 <p>Target match means the extension is already installed in the target browser. Chrome Web Store matching, CRX download and storage conversion are run separately for Firefox → Chromium.</p>
 <table><thead><tr><th>Name</th><th>ID</th><th>Version</th><th>Installed in target</th><th>Store</th><th>Source data paths</th></tr></thead>
 <tbody>$rows</tbody></table>
