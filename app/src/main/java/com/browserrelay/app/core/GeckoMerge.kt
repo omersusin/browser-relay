@@ -113,6 +113,7 @@ internal object GeckoMerge {
                             val existing = findPlaceId(dst, url)
                             if (existing != null) {
                                 idMap[srcId] = existing
+                                updatePlaceStats(dst, existing, placeCursor, placeInsertCols)
                                 continue
                             }
                             val values = ContentValues()
@@ -211,15 +212,6 @@ internal object GeckoMerge {
         val dstCols = columns(dst, "moz_bookmarks")
         if ("id" !in srcCols || "parent" !in srcCols || "type" !in srcCols) return 0
         if ("id" !in dstCols || "parent" !in dstCols || "type" !in dstCols) return 0
-
-        data class Folder(
-            val id: Long,
-            val parent: Long,
-            val title: String?,
-            val position: Long,
-            val dateAdded: Long,
-            val lastModified: Long
-        )
 
         val folders = LinkedHashMap<Long, SourceFolder>()
         src.rawQuery(
@@ -371,6 +363,49 @@ internal object GeckoMerge {
     private fun findPlaceId(db: SQLiteDatabase, url: String): Long? {
         db.rawQuery("SELECT id FROM moz_places WHERE url = ? LIMIT 1", arrayOf(url)).use {
             return if (it.moveToFirst()) it.getLong(0) else null
+        }
+    }
+
+    /**
+     * Keep the target row's counters at least as high as the source's when the
+     * URL exists on both sides. Without this the target's History list shows
+     * the imported visits but its visit count and "last visited" stay stale.
+     */
+    private fun updatePlaceStats(
+        db: SQLiteDatabase,
+        placeId: Long,
+        cursor: Cursor,
+        columns: List<String>
+    ) {
+        val countColumn = when {
+            "visit_count_local" in columns -> "visit_count_local"
+            "visit_count" in columns -> "visit_count"
+            else -> null
+        }
+        if (countColumn != null) {
+            val count = value(cursor, countColumn) as? Long ?: 0L
+            if (count > 0) {
+                db.execSQL(
+                    "UPDATE moz_places SET $countColumn = " +
+                        "MAX(COALESCE($countColumn, 0), ?) WHERE id = ?",
+                    arrayOf<Any>(count, placeId)
+                )
+            }
+        }
+        val dateColumn = when {
+            "last_visit_date_local" in columns -> "last_visit_date_local"
+            "last_visit_date" in columns -> "last_visit_date"
+            else -> null
+        }
+        if (dateColumn != null) {
+            val date = value(cursor, dateColumn) as? Long ?: 0L
+            if (date > 0) {
+                db.execSQL(
+                    "UPDATE moz_places SET $dateColumn = " +
+                        "MAX(COALESCE($dateColumn, 0), ?) WHERE id = ?",
+                    arrayOf<Any>(date, placeId)
+                )
+            }
         }
     }
 

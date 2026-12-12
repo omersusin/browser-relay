@@ -246,6 +246,16 @@
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnPruneBackups"
+            style="@style/Widget.BrowserRelay.Button.Outlined"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="10dp"
+            android:text="@string/settings_prune_backups"
+            app:icon="@drawable/ic_restore"
+            app:iconGravity="textStart" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnDeleteBackups"
             style="@style/Widget.BrowserRelay.Button.Outlined"
             android:layout_width="match_parent"

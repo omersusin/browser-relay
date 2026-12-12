@@ -79,6 +79,7 @@ class MainActivity : AppCompatActivity() {
         const val KEY_TARGET = "target_package"
         const val KEY_HISTORY = "recent_history"
         const val KEY_THEME = "theme_mode"
+        const val BACKUP_KEEP = 5
     }
 
     private lateinit var b: ActivityMainBinding
@@ -1539,12 +1540,16 @@ class MainActivity : AppCompatActivity() {
                 binding.txtSettingsBackups.text =
                     getString(R.string.settings_backups_count, backups.size)
                 binding.btnDeleteBackups.isEnabled = backups.isNotEmpty()
+                binding.btnPruneBackups.isEnabled = backups.size > BACKUP_KEEP
             }
         }
         updateBackups()
 
         binding.btnDeleteBackups.setOnClickListener {
             confirmDeleteBackups { updateBackups() }
+        }
+        binding.btnPruneBackups.setOnClickListener {
+            confirmPruneBackups { updateBackups() }
         }
 
         dialog.show()
@@ -1649,6 +1654,24 @@ class MainActivity : AppCompatActivity() {
                     val count = mover.clearBackups()
                     toast(
                         if (count > 0) getString(R.string.deleted_backups, count)
+                        else getString(R.string.no_backup)
+                    )
+                    onDone?.invoke()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmPruneBackups(onDone: (() -> Unit)? = null) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_prune_backups)
+            .setMessage(R.string.confirm_prune_backups_msg)
+            .setPositiveButton(R.string.prune_backups) { _, _ ->
+                lifecycleScope.launch {
+                    val count = mover.pruneBackups(BACKUP_KEEP)
+                    toast(
+                        if (count > 0) getString(R.string.pruned_backups, count)
                         else getString(R.string.no_backup)
                     )
                     onDone?.invoke()

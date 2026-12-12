@@ -28,6 +28,8 @@ class DataMover(private val context: Context) {
 
         private val DATABASE_SIDECARS = listOf("-wal", "-shm", "-journal")
         private val DATABASE_SIDECARS_WITH_MAIN = listOf("", "-wal", "-shm", "-journal")
+        private val BACKUP_PATH_RE =
+            Regex("""^/data/local/tmp/browser_relay/backup_\d{8}_\d{6}$""")
 
         private val KNOWN_GECKO = setOf(
             "org.mozilla.firefox", "org.mozilla.firefox_beta",
@@ -189,6 +191,7 @@ class DataMover(private val context: Context) {
             }
 
             val patchFailures = mutableListOf<String>()
+            val mergeReports = mutableListOf<String>()
             if (exitCode == 0) {
                 emitProgress(onProgress, 6, "Finishing", "Finishing: patching and verifying the target profile...", 96)
                 if (engine == BrowserType.CHROMIUM) {
@@ -199,8 +202,8 @@ class DataMover(private val context: Context) {
                         patchFailures.addAll(verifyChromiumExtensions(sourcePkg, targetPkg))
                     }
                 } else if (engine == BrowserType.GECKO) {
-                    val (mergeReports, mergeFailures) = mergeGeckoPending(targetPkg, onProgress)
-                    warnings.addAll(mergeReports)
+                    val (reports, mergeFailures) = mergeGeckoPending(targetPkg, onProgress)
+                    mergeReports.addAll(reports)
                     patchFailures.addAll(mergeFailures)
                     if (options.includeExtensions) {
                         kotlinPatchGecko(sourcePkg, targetPkg).forEach {
@@ -218,7 +221,7 @@ class DataMover(private val context: Context) {
             }
 
             exportDiagnostics(sourcePkg, targetPkg, exitCode, errors, warnings + patchFailures, logLines)
-            buildResult(exitCode, errors, warnings, patchFailures, logLines)
+            buildResult(exitCode, errors, warnings, patchFailures, logLines, mergeReports)
 
         } catch (e: Exception) {
             exportDiagnostics(
@@ -254,6 +257,25 @@ class DataMover(private val context: Context) {
                 RootHelper.exec("rm -rf ${BrowserPaths.q(WORK_DIR)}/backup_*")
             }
             count
+        } catch (_: Exception) { 0 }
+    }
+
+    /**
+     * Explicit retention action from Settings. The newest [keep] backups stay
+     * untouched; older ones are deleted only after the user confirms. This is
+     * never called automatically, because a backup is the only way back from
+     * a migration that looked successful but was not.
+     */
+    suspend fun pruneBackups(keep: Int): Int = withContext(Dispatchers.IO) {
+        if (keep < 0) return@withContext 0
+        try {
+            val stale = listBackups().drop(keep)
+            var deleted = 0
+            for ((path, _) in stale) {
+                if (!BACKUP_PATH_RE.matches(path)) continue
+                if (RootHelper.exec("rm -rf ${BrowserPaths.q(path)}").success) deleted++
+            }
+            deleted
         } catch (_: Exception) { 0 }
     }
 
@@ -809,7 +831,8 @@ class DataMover(private val context: Context) {
         errs: List<String>,
         warns: List<String>,
         patchFailures: List<String>,
-        lines: List<String>
+        lines: List<String>,
+        mergeReports: List<String> = emptyList()
     ): MigrationResult {
         val hardScriptErrors = errs.filterNot { isBenignDiscoveryError(it) }
         return when {
@@ -820,12 +843,18 @@ class DataMover(private val context: Context) {
             }
             patchFailures.isNotEmpty() || hardScriptErrors.isNotEmpty() -> MigrationResult.Partial(
                 message = "The main data was copied, but some items need attention.",
-                successItems = listOf("Profile data copied to the target."),
+                successItems = (listOf("Profile data copied to the target.") + mergeReports).distinct(),
                 failedItems = (patchFailures + hardScriptErrors).distinct(),
                 logPath = LOG_FILE
             )
             else -> MigrationResult.Success(
-                "Migration successful!",
+                buildString {
+                    append("Migration successful!")
+                    if (mergeReports.isNotEmpty()) {
+                        append("\n")
+                        append(mergeReports.joinToString("\n"))
+                    }
+                },
                 warns.distinct(),
                 LOG_FILE
             )

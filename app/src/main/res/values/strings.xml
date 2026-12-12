@@ -161,6 +161,11 @@
     <!-- Dialogs -->
     <string name="confirm_delete_backups">Delete all backups?</string>
     <string name="confirm_delete_backups_msg">You will not be able to roll back previous migrations.</string>
+    <string name="settings_prune_backups">Keep newest 5</string>
+    <string name="confirm_prune_backups">Remove older backups?</string>
+    <string name="confirm_prune_backups_msg">Only the 5 newest backups stay. Older rollback points are deleted permanently.</string>
+    <string name="prune_backups">Remove old</string>
+    <string name="pruned_backups">Deleted %1$d old backup(s).</string>
     <string name="restore_title">Restore latest backup?</string>
     <string name="restore_msg">The target browser will be stopped and its profile restored from %1$s.</string>
     <string name="restore">Restore</string>

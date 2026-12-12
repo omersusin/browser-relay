@@ -161,6 +161,11 @@
     <!-- Dialogs -->
     <string name="confirm_delete_backups">Tüm yedekler silinsin mi?</string>
     <string name="confirm_delete_backups_msg">Önceki taşımaları geri alamayacaksınız.</string>
+    <string name="settings_prune_backups">En yeni 5 kalsın</string>
+    <string name="confirm_prune_backups">Eski yedekler silinsin mi?</string>
+    <string name="confirm_prune_backups_msg">Yalnızca en yeni 5 yedek kalır. Daha eski geri dönüş noktaları kalıcı olarak silinir.</string>
+    <string name="prune_backups">Eskileri sil</string>
+    <string name="pruned_backups">%1$d eski yedek silindi.</string>
     <string name="restore_title">En son yedek geri yüklensin mi?</string>
     <string name="restore_msg">Hedef tarayıcı durdurulacak ve profili %1$s konumundan geri yüklenecek.</string>
     <string name="restore">Geri yükle</string>
