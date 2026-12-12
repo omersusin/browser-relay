@@ -1059,14 +1059,15 @@ main() {
         fi
 
         if [ -z "$src_decrypted" ]; then
-            # Older Nightly/Gecko builds can leave a plain-text copy next to
-            # the Keystore store. It may be slightly older, but it is still a
-            # valid account state when the Keystore bridge cannot run.
+            # Some builds leave a plain-text copy of the FxA state next to the
+            # Keystore store. Its tokens are bound to the source package and
+            # are not protected by Android Keystore, so transplanting it both
+            # leaks the token into another sandbox and usually fails to sign
+            # in anyway. Never copy it; ask the user to sign in on the target.
             for f in "$src_sp/fxaAppState.xml" "$src_sp/fxaStateAC_kp_pre_m.xml"; do
                 [ -f "$f" ] || continue
                 if grep -q 'name="fxaState"[^>]*>[^<]' "$f" 2>/dev/null; then
                     src_plain="$f"
-                    account_transferable=1
                     break
                 fi
             done
@@ -1075,7 +1076,7 @@ main() {
         if [ -n "$src_decrypted" ]; then
             log_ok "Using the account decrypted from Nightly's Keystore"
         elif [ -n "$src_plain" ]; then
-            log_info "Using Nightly's plain-text account fallback ($(basename "$src_plain"))"
+            log_warn "Firefox Account state exists only as unprotected plain text; it was not copied. Sign in on the target to create a Keystore-protected state."
         fi
     fi
 
@@ -1118,6 +1119,15 @@ main() {
                     # This is the target's own settings file. Preserve it.
                     continue
                     ;;
+                *_preferences.xml)
+                    # A different Gecko browser's settings file (for example
+                    # net.waterfox.android.release_preferences.xml or an old
+                    # org.mozilla.firefox_beta_preferences.xml). Copying it
+                    # makes the target read another product's namespace and
+                    # can reset setup/account/extension state.
+                    log_info "Skipping foreign browser settings: $fname"
+                    continue
+                    ;;
             esac
 
             safe_cp "$f" "${dst_sp}/${fname}" "shared_pref: $fname"
@@ -1145,10 +1155,6 @@ main() {
                 log_warn "Decrypted account could not be written to the target"
             fi
             rm -f "$src_decrypted" 2>/dev/null
-        elif [ -n "$src_plain" ]; then
-            if safe_cp "$src_plain" "$dst_sp/fxaAppState.xml" "Firefox Account state (plain-text fallback)"; then
-                account_written=1
-            fi
         else
             log_warn "No Firefox Account state could be written; target account preserved"
         fi
@@ -1183,6 +1189,8 @@ PREFEOF
             log_warn "No usable Firefox Account state was written; target account was left as it was"
         fi
         log_info "Target account state was backed up in $BACKUP_DIR/target_shared_prefs"
+    elif [ -n "$src_plain" ]; then
+        log_warn "Firefox Account state was found only as unprotected plain text and was not copied. Sign in on the target to create a protected state."
     elif [ -n "$src_secure" ] || [ -f "$src_sp/fxaStatePrefAC.xml" ] || \
          [ -f "$src_sp/fxaStateAC_kp_post_m.xml" ] || [ -f "$src_sp/fxaStateAC_kp_pre_m.xml" ]; then
         # SecureAbove22Preferences was present but the bridge could not unlock
